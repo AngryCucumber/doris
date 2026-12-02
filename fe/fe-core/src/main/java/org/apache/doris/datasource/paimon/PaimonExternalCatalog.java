@@ -14,11 +14,13 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Modified for MassDB SQL. See MODIFICATIONS.md for details.
 
 package org.apache.doris.datasource.paimon;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.CatalogProperty;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.InitCatalogLog;
@@ -61,6 +63,9 @@ import java.util.function.Predicate;
 // The subclasses of this class are all deprecated, only for meta persistence compatibility.
 public class PaimonExternalCatalog extends ExternalCatalog {
     private static final Logger LOG = LogManager.getLogger(PaimonExternalCatalog.class);
+    // Catalog type of MassDB Lake, the company's Paimon-based lake product. Such a catalog is a Paimon
+    // catalog in every respect; it only keeps reporting the type it was created with.
+    public static final String MASSDB_LAKE = "massdb-lake";
     public static final String PAIMON_CATALOG_TYPE = "paimon.catalog.type";
     public static final String PAIMON_FILESYSTEM = "filesystem";
     public static final String PAIMON_HMS = "hms";
@@ -84,6 +89,19 @@ public class PaimonExternalCatalog extends ExternalCatalog {
                                  String comment) {
         super(catalogId, name, InitCatalogLog.Type.PAIMON, comment);
         catalogProperty = new CatalogProperty(resource, props);
+    }
+
+    /**
+     * SHOW CATALOGS, the catalogs() table function and ALTER CATALOG see "massdb-lake" for a catalog created with
+     * that type and "paimon" otherwise. The persisted catalog stays a Paimon catalog either way.
+     */
+    @Override
+    public String getType() {
+        if (catalogProperty != null
+                && MASSDB_LAKE.equalsIgnoreCase(catalogProperty.getOrDefault(CatalogMgr.CATALOG_TYPE_PROP, ""))) {
+            return MASSDB_LAKE;
+        }
+        return super.getType();
     }
 
     @Override

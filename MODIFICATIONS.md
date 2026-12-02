@@ -4,6 +4,33 @@ MassDB SQL is derived from Apache Doris. Upstream source baseline: `917b20be8387
 
 This inventory describes distribution changes, not a claim that all changes are owned by the company. Original Apache and third-party notices remain applicable. It supplements modification notices within editable files; it does not replace those notices.
 
+## Catalog type `massdb-lake` for MassDB Lake (2026-12-02)
+
+- Requested on 2026-12-02: MassDB Lake, the company's Paimon-based lake
+  product, can be attached with `CREATE CATALOG ... PROPERTIES ("type" =
+  "massdb-lake", ...)` and behaves exactly like `"type" = "paimon"`. It takes
+  the same `paimon.catalog.type` values and properties, and creates the same
+  `PaimonExternalCatalog`, with the same metadata caches, scans, readers and
+  DDL.
+- `CatalogFactory.java` builds a Paimon catalog for `massdb-lake`.
+  `MetastoreProperties.java` adds `massdb-lake` as an alias of the `PAIMON`
+  metastore type. `FileQueryScanNode.java` lets such catalogs use the file
+  split cache, like `paimon` catalogs.
+- `PaimonExternalCatalog.java` reports the type the catalog was created with.
+  `SHOW CATALOGS`, the `catalogs()` table function, `SHOW CREATE CATALOG` and
+  `ALTER CATALOG` (which still rejects a change of `type`) show
+  `massdb-lake` for such a catalog and `paimon` for every other Paimon
+  catalog. Table engine names stay `paimon`.
+- Compatibility: the edit log and the image keep `"type" = "massdb-lake"` in
+  the catalog properties. A MassDB SQL FE without this change exits when it
+  replays the creation of such a catalog from the edit log ("Unknown catalog
+  type"); restored from an image, the catalog is listed as `paimon` but fails
+  to initialize ("Unknown metastore type value 'massdb-lake'" in `fe.log`),
+  so its databases appear not to exist. Before downgrading, drop these
+  catalogs (recreate them with `paimon` if needed) and let every FE write a
+  new image after the drop.
+- Test: `fe/fe-core/src/test/java/org/apache/doris/datasource/massdb/MassdbLakeCatalogTypeTest.java`.
+
 ## Follow upstream 4.1.5: roll back changes that 2.0.5 does not carry (2026-11-25)
 
 - Requested on 2026-11-25: `2.1.5` follows upstream `4.1.5-release` and keeps

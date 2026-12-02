@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Modified for MassDB SQL. See MODIFICATIONS.md for details.
 
 package org.apache.doris.datasource.property.metastore;
 
@@ -46,7 +47,8 @@ public class MetastoreProperties extends ConnectionProperties {
     public enum Type {
         HMS("hms"),
         ICEBERG("iceberg"),
-        PAIMON("paimon"),
+        // "massdb-lake" is MassDB Lake, a Paimon-based lake product.
+        PAIMON("paimon", "massdb-lake"),
         GLUE("glue"),
         DLF("dlf"),
         DATAPROC("dataproc"),

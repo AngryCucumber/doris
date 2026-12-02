@@ -24,6 +24,12 @@ floating-point signed zero and timestamp fractions at precisions 0 through 6.
 Parameterized array elements use the precision, scale and length in the Doris type
 declaration instead of the outer array column's JDBC metadata.
 
+Catalogs of MassDB Lake, the company's Paimon-based lake product, can be created
+with "type" = "massdb-lake". They take the same properties and behave exactly like
+"type" = "paimon" catalogs; SHOW CATALOGS and the catalogs() table function report
+massdb-lake. An FE without this change cannot load such a catalog: drop it and let
+every FE write a new image before downgrading.
+
 Upstream source baseline: Apache Doris 4.1.5-release source version on branch-4.1.
 Upstream commit: 917b20be83878e98f94e3ebf7efccc80346e3e50
 Source: https://github.com/apache/doris/commit/917b20be83878e98f94e3ebf7efccc80346e3e50
@@ -61,6 +67,10 @@ JDBC catalog 同时识别 Doris 和 MassDB 版本声明，连接 MassDB 时保�
 同时修复 JDBC 数组解码经浮点数中转导致的大整数精度丢失，涵盖嵌套数组。
 数组读取及 JDBC 查询后写入保留 NULL 元素、嵌套 NULL 数组、浮点负零和 0–6 位时间精度。
 数组元素的小数精度、标度及字符串长度从 Doris 完整类型声明读取，避免误用外层列元数据。
+
+基于 Paimon 的湖仓产品 MassDB Lake 可用 "type" = "massdb-lake" 创建 catalog，属性与行为同
+"type" = "paimon"；SHOW CATALOGS 与 catalogs() 表函数显示 massdb-lake。
+不含此修改的 FE 无法加载此类 catalog，降级前须删除并让各 FE 生成新的元数据镜像。
 
 修改说明：包含 MassDB 品牌与页面、SQL/搜索及事务/报告处理调整、上游补丁回移，
 以及构建部署修改。FE/UI 的 Logo、favicon 和登录背景已替换，增加公司署名、
