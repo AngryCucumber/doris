@@ -30,6 +30,7 @@
     "fe/fe-core/src/main/java/org/apache/doris/massdb/license/LicenseClock.java",
     "fe/fe-core/src/main/java/org/apache/doris/massdb/license/LicenseClockRepair.java",
     "fe/fe-core/src/main/java/org/apache/doris/massdb/license/LicenseClockRepairVerifier.java",
+    "fe/fe-core/src/main/java/org/apache/doris/massdb/license/LicenseCodec.java",
     "fe/fe-core/src/main/java/org/apache/doris/massdb/license/LicenseImportPolicy.java",
     "fe/fe-core/src/main/java/org/apache/doris/massdb/license/LicenseImportState.java",
     "fe/fe-core/src/main/java/org/apache/doris/massdb/license/LicenseRepairException.java",
@@ -100,9 +101,9 @@
     "tools/backup-restore/test_massdb_backup.py"
   ],
   "apache": [
-    "docker-compose/docker-compose.be-host.yml",
-    "docker-compose/docker-compose.fe-host.yml",
-    "docker-compose/docker-compose.same-host.yml",
+    "docker-compose/docker-compose.host.yml",
+    "docker-compose/docker-compose.override.yml",
+    "docker-compose/docker-compose.yml",
     "fe/fe-core/src/test/java/org/apache/doris/master/ReportHandlerTest.java"
   ],
   "modifiedUpstream": {
@@ -226,6 +227,10 @@
       "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
       "notice": "Modified for MassDB SQL. See MODIFICATIONS.md for details."
     },
+    "fe/fe-core/src/main/java/org/apache/doris/httpv2/rest/CopyIntoAction.java": {
+      "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
+      "notice": "Modified for MassDB SQL. See MODIFICATIONS.md for details."
+    },
     "fe/fe-core/src/main/java/org/apache/doris/httpv2/rest/FeVersionInfoAction.java": {
       "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
       "notice": "Modified for MassDB SQL. See MODIFICATIONS.md for details."
@@ -271,10 +276,6 @@
       "notice": "Modified for MassDB SQL. See MODIFICATIONS.md for details."
     },
     "fe/fe-core/src/main/java/org/apache/doris/system/SystemInfoService.java": {
-      "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
-      "notice": "Modified for MassDB SQL. See MODIFICATIONS.md for details."
-    },
-    "fe/fe-core/src/main/java/org/apache/doris/task/AgentTaskCleanupDaemon.java": {
       "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
       "notice": "Modified for MassDB SQL. See MODIFICATIONS.md for details."
     },
@@ -601,6 +602,70 @@
     "be/src/olap/rowset/segment_v2/inverted_index/query_v2/collect/doc_set_collector.cpp": {
       "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
       "notice": "Modified for MassDB SQL. See MODIFICATIONS.md for details."
+    },
+    "conf/fe.conf": {
+      "originalHeaderSha256": "0128fa96946942192cb4f7888e056a74a13d2b39ca375aa985f2437dd6715cda",
+      "notice": "Modified for MassDB SQL. See MODIFICATIONS.md for details."
+    },
+    "fe/fe-common/src/main/java/org/apache/doris/common/FeMetaVersion.java": {
+      "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
+      "notice": "Modified for MassDB SQL. See MODIFICATIONS.md for details."
+    },
+    "fe/fe-core/src/main/antlr4/org/apache/doris/nereids/DorisLexer.g4": {
+      "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
+      "notice": "Modified by Xiamen Meiya Pico Information Security Research Institute Co., Ltd."
+    },
+    "fe/fe-core/src/main/antlr4/org/apache/doris/nereids/DorisParser.g4": {
+      "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
+      "notice": "Modified by Xiamen Meiya Pico Information Security Research Institute Co., Ltd."
+    },
+    "fe/fe-core/src/main/java/org/apache/doris/common/profile/SummaryProfile.java": {
+      "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
+      "notice": "Modified by Xiamen Meiya Pico Information Security Research Institute Co., Ltd."
+    },
+    "fe/fe-core/src/main/java/org/apache/doris/httpv2/rest/StmtExecutionAction.java": {
+      "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
+      "notice": "Modified by Xiamen Meiya Pico Information Security Research Institute Co., Ltd."
+    },
+    "fe/fe-core/src/main/java/org/apache/doris/journal/JournalEntity.java": {
+      "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
+      "notice": "Modified for MassDB SQL. See MODIFICATIONS.md for details."
+    },
+    "fe/fe-core/src/main/java/org/apache/doris/nereids/parser/LogicalPlanBuilder.java": {
+      "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
+      "notice": "Modified by Xiamen Meiya Pico Information Security Research Institute Co., Ltd."
+    },
+    "fe/fe-core/src/main/java/org/apache/doris/nereids/parser/LogicalPlanBuilderForEncryption.java": {
+      "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
+      "notice": "Modified by Xiamen Meiya Pico Information Security Research Institute Co., Ltd."
+    },
+    "fe/fe-core/src/main/java/org/apache/doris/nereids/parser/SqlDialectHelper.java": {
+      "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
+      "notice": "Modified by Xiamen Meiya Pico Information Security Research Institute Co., Ltd."
+    },
+    "fe/fe-core/src/main/java/org/apache/doris/nereids/trees/plans/PlanType.java": {
+      "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
+      "notice": "Modified by Xiamen Meiya Pico Information Security Research Institute Co., Ltd."
+    },
+    "fe/fe-core/src/main/java/org/apache/doris/persist/meta/MetaPersistMethod.java": {
+      "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
+      "notice": "Modified for MassDB SQL. See MODIFICATIONS.md for details."
+    },
+    "fe/fe-core/src/main/java/org/apache/doris/persist/meta/MetaReader.java": {
+      "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
+      "notice": "Modified for MassDB SQL. See MODIFICATIONS.md for details."
+    },
+    "fe/fe-core/src/main/java/org/apache/doris/persist/meta/PersistMetaModules.java": {
+      "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
+      "notice": "Modified for MassDB SQL. See MODIFICATIONS.md for details."
+    },
+    "fe/fe-core/src/main/java/org/apache/doris/qe/AuditLogHelper.java": {
+      "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
+      "notice": "Modified by Xiamen Meiya Pico Information Security Research Institute Co., Ltd."
+    },
+    "fe/fe-core/src/main/java/org/apache/doris/qe/OriginStatement.java": {
+      "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
+      "notice": "Modified by Xiamen Meiya Pico Information Security Research Institute Co., Ltd."
     }
   }
 }

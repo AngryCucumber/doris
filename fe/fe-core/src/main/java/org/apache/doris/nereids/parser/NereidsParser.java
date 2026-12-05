@@ -48,9 +48,12 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import org.antlr.v4.runtime.BaseErrorListener;
 import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.CommonTokenStream;
+import org.antlr.v4.runtime.ConsoleErrorListener;
 import org.antlr.v4.runtime.ParserRuleContext;
+import org.antlr.v4.runtime.RecognitionException;
 import org.antlr.v4.runtime.Recognizer;
 import org.antlr.v4.runtime.Token;
 import org.antlr.v4.runtime.TokenSource;
@@ -237,36 +240,39 @@ public class NereidsParser {
 
     private List<StatementBase> parseSQLWithDialect(String sql,
                                                     SessionVariable sessionVariable) {
-        // Native management syntax must not expose certificate bytes to dialect converters.
-        if (LicenseSqlRedactor.requiresNativeParser(sql,
-                (sessionVariable.getSqlMode() & SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES) != 0)) {
-            return parseSQL(sql);
-        }
         @Nullable Dialect sqlDialect = Dialect.getByName(sessionVariable.getSqlDialect());
         if (sqlDialect == null) {
             return parseSQL(sql);
         }
-
-        PluginMgr pluginMgr = Env.getCurrentEnv().getPluginMgr();
-        List<DialectConverterPlugin> plugins = pluginMgr.getActiveDialectPluginList(sqlDialect);
-        for (DialectConverterPlugin plugin : plugins) {
-            try {
-                List<StatementBase> statementBases = plugin.parseSqlWithDialect(sql, sessionVariable);
-                if (CollectionUtils.isNotEmpty(statementBases)) {
-                    return statementBases;
-                }
-            } catch (Throwable throwable) {
-                if (LicenseSqlRedactor.isSensitive(sql)) {
-                    LOG.warn("Parse license-bearing SQL with dialect {} failed; input and details redacted",
-                            sqlDialect);
-                } else {
-                    LOG.warn("Parse sql with dialect {} failed, plugin: {}, sql: {}.",
-                            sqlDialect, plugin.getClass().getSimpleName(), sql, throwable);
+        boolean noBackslashEscapes = (sessionVariable.getSqlMode() & SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES) != 0;
+        if (sqlDialect != Dialect.DORIS) {
+            // Native management syntax must not expose certificate bytes to dialect converters.
+            if (LicenseSqlRedactor.requiresNativeParser(sql, noBackslashEscapes)) {
+                return parseSQL(sql);
+            }
+            PluginMgr pluginMgr = Env.getCurrentEnv().getPluginMgr();
+            List<DialectConverterPlugin> plugins = pluginMgr.getActiveDialectPluginList(sqlDialect);
+            for (DialectConverterPlugin plugin : plugins) {
+                try {
+                    List<StatementBase> statementBases = plugin.parseSqlWithDialect(sql, sessionVariable);
+                    if (CollectionUtils.isNotEmpty(statementBases)) {
+                        return statementBases;
+                    }
+                } catch (Throwable throwable) {
+                    if (LicenseSqlRedactor.isSensitive(sql)) {
+                        LOG.warn("Parse license-bearing SQL with dialect {} failed; input and details redacted",
+                                sqlDialect);
+                    } else {
+                        LOG.warn("Parse sql with dialect {} failed, plugin: {}, sql: {}.",
+                                sqlDialect, plugin.getClass().getSimpleName(), sql, throwable);
+                    }
                 }
             }
         }
 
-        if (ConnectContext.get().isRunProcedure()) {
+        ConnectContext context = ConnectContext.get();
+        if (context != null && context.isRunProcedure()
+                && !LicenseSqlRedactor.requiresNativeParser(sql, noBackslashEscapes)) {
             return parseSQL(sql, new PLSqlLogicalPlanBuilder());
         }
         // fallback if any exception occurs before
@@ -508,10 +514,19 @@ public class NereidsParser {
     private static CommonTokenStream parseAllTokens(String sql) {
         DorisLexer lexer = new DorisLexer(new CaseInsensitiveStream(CharStreams.fromString(sql)));
         lexer.isNoBackslashEscapes = SqlModeHelper.hasNoBackSlashEscapes();
-        if (LicenseSqlRedactor.isSensitive(sql)) {
-            lexer.removeErrorListeners();
-            lexer.addErrorListener(PARSE_ERROR_LISTENER);
-        }
+        lexer.removeErrorListeners();
+        lexer.addErrorListener(new BaseErrorListener() {
+            @Override
+            public void syntaxError(Recognizer<?, ?> recognizer, Object offendingSymbol, int line,
+                    int charPositionInLine, String msg, RecognitionException e) {
+                if (LicenseSqlRedactor.isSensitive(sql)) {
+                    PARSE_ERROR_LISTENER.syntaxError(recognizer, offendingSymbol, line, charPositionInLine, msg, e);
+                } else {
+                    ConsoleErrorListener.INSTANCE.syntaxError(
+                            recognizer, offendingSymbol, line, charPositionInLine, msg, e);
+                }
+            }
+        });
         CommonTokenStream tokenStream = new CommonTokenStream(lexer);
         tokenStream.fill();
         return tokenStream;

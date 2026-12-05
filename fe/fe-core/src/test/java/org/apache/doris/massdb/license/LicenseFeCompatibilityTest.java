@@ -651,6 +651,62 @@ class LicenseFeCompatibilityTest {
         }
     }
 
+    @Test
+    void distinctPeerEndpointsAreProbedInParallelSoSlowPeersDoNotStarveFastPeers() throws Exception {
+        String[] originalPorts = Config.massdb_license_fe_management_ports;
+        List<HttpServer> servers = new ArrayList<>();
+        try {
+            long self = System.currentTimeMillis();
+            List<Frontend> frontends = new ArrayList<>();
+            List<String> ports = new ArrayList<>();
+            frontends.add(member());
+            for (int i = 0; i < 4; i++) {
+                final boolean slow = i < 2;
+                HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+                server.createContext("/api/license/capability", exchange -> {
+                    try {
+                        if (slow) {
+                            Thread.sleep(1200);
+                            byte[] bytes = "{}".getBytes(StandardCharsets.UTF_8);
+                            exchange.sendResponseHeaders(503, bytes.length);
+                            exchange.getResponseBody().write(bytes);
+                        } else {
+                            byte[] bytes = ("{\"wall_time_millis\":" + System.currentTimeMillis() + "}")
+                                    .getBytes(StandardCharsets.UTF_8);
+                            exchange.sendResponseHeaders(200, bytes.length);
+                            exchange.getResponseBody().write(bytes);
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        exchange.close();
+                    }
+                });
+                server.start();
+                servers.add(server);
+                int editPort = 9200 + i;
+                frontends.add(new Frontend(FrontendNodeType.FOLLOWER, "par-peer-" + i, "127.0.0.1", editPort));
+                ports.add("127.0.0.1:" + editPort + "=" + server.getAddress().getPort());
+            }
+            Env env = Mockito.mock(Env.class);
+            Mockito.when(env.getNodeName()).thenReturn("fe-member");
+            Mockito.when(env.getToken()).thenReturn("cluster-secret-material");
+            Mockito.when(env.getFrontends(null)).thenReturn(frontends);
+            Config.massdb_license_fe_management_ports = ports.toArray(new String[0]);
+            long started = System.nanoTime();
+            Assertions.assertEquals(LicenseClock.PeerVerdict.AGREE,
+                    LicenseFeCompatibility.peerClockVerdict(env, self, 1000));
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            Assertions.assertTrue(elapsedMillis < 2200,
+                    "Two 1.2s peers should run concurrently instead of serially, took " + elapsedMillis + "ms");
+        } finally {
+            for (HttpServer server : servers) {
+                server.stop(0);
+            }
+            Config.massdb_license_fe_management_ports = originalPorts;
+        }
+    }
+
     private static Frontend member() {
         return new Frontend(FrontendNodeType.FOLLOWER, "fe-member", "127.0.0.2", 9010);
     }

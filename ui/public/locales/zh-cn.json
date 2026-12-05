@@ -277,6 +277,8 @@
             "ACCESS_DENIED": "需要 ADMIN 权限，已清除旧详情和输入。",
             "UNAUTHENTICATED": "会话已失效，请重新登录。",
             "CSRF_REJECTED": "同源安全检查未通过，请检查反向代理是否正确保留请求来源。",
+            "HTTPS_REQUIRED": "当前集群已启用 HTTPS，请通过 HTTPS 地址访问授权管理页面。",
+            "LICENSE_STORE_UNAVAILABLE": "本节点授权信任库不可用，请检查 FE 日志与配置。",
             "LICENSE_SUBMISSION_UNKNOWN": "尚不能确认提交结果，请查询回执，不应据此判定提交失败。",
             "LICENSE_IMPORT_HISTORY_UNAVAILABLE": "现有历史记录暂时无法确认该次提交。",
             "LICENSE_IMPORT_SUPERSEDED": "该证书的序号不高于已接受的最高序号，已被取代，不会被接受，无需重试。请导入序号更高的证书。",

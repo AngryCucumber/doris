@@ -31,7 +31,6 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 
 /** SQL adapter for the shared license management service. No certificate bytes enter result metadata. */
 public final class LicenseCommand extends ShowCommand implements NeedAuditEncryption {
@@ -134,17 +133,7 @@ public final class LicenseCommand extends ShowCommand implements NeedAuditEncryp
         } catch (NumberFormatException exception) {
             return;
         }
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        long applied = ctx.getEnv().getLicenseManager().getAppliedVersion();
-        while (applied < committed && System.nanoTime() < deadline) {
-            try {
-                Thread.sleep(20);
-            } catch (InterruptedException exception) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-            applied = ctx.getEnv().getLicenseManager().getAppliedVersion();
-        }
+        long applied = LicenseCodec.awaitAppliedVersion(ctx.getEnv().getLicenseManager(), committed, 5000, 20);
         setValue(result, "applied_version", Long.toString(applied));
         setValue(result, "submission_status", applied >= committed ? "APPLIED" : "COMMITTED");
         setValue(result, "reason", applied >= committed ? "LICENSE_APPLIED" : "LICENSE_COMMITTED_PENDING_APPLY");
@@ -188,15 +177,14 @@ public final class LicenseCommand extends ShowCommand implements NeedAuditEncryp
             } catch (LicenseException exception) {
                 // An invalid or oversized candidate has no trustworthy confirmation identifier.
             }
-        } else if (action == Action.IMPORT_RECEIPT && payload != null && payload.matches("[0-9a-f]{64}")) {
+        } else if (action == Action.IMPORT_RECEIPT && LicenseText.isHex64(payload)) {
             body.put("fingerprint", payload);
         } else if (action == Action.CLOCK_REPAIR) {
             String repairId = LicenseConfirmationIds.repairIdHint(payload);
             if (repairId != null) {
                 body.put("repair_id", repairId);
             }
-        } else if (action == Action.CLOCK_REPAIR_RECEIPT && payload != null
-                && payload.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")) {
+        } else if (action == Action.CLOCK_REPAIR_RECEIPT && LicenseCodec.isCanonicalUuid(payload)) {
             body.put("repair_id", payload);
         }
         body.put("committed_version", null);

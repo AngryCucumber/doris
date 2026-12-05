@@ -284,6 +284,32 @@ class LicenseTrustStoreTest {
     }
 
     @Test
+    void requireSafeReplacementRejectsCrossPurposeReuseIncludingTrustKeys() throws Exception {
+        KeyPair trustKey = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        ObjectNode withTrust = manifest();
+        ((ArrayNode) withTrust.get("keys")).add(entry("trust-root", "trust", trustKey));
+        LicenseTrustStore current = LicenseTrustStore.parse(bytes(withTrust));
+
+        ObjectNode repurposedTrustId = single(entry("trust-root", "license", trustKey));
+        LicenseException idError = Assertions.assertThrows(LicenseException.class,
+                () -> current.requireSafeReplacement(LicenseTrustStore.parse(bytes(repurposedTrustId)),
+                        Collections.emptyList(), Collections.emptySet(), Collections.emptySet()));
+        Assertions.assertEquals(LicenseErrorCode.KEY_STILL_REQUIRED, idError.getErrorCode());
+
+        ObjectNode repurposedTrustMaterial = single(entry("other-id", "time_repair", trustKey));
+        LicenseException materialError = Assertions.assertThrows(LicenseException.class,
+                () -> current.requireSafeReplacement(LicenseTrustStore.parse(bytes(repurposedTrustMaterial)),
+                        Collections.emptyList(), Collections.emptySet(), Collections.emptySet()));
+        Assertions.assertEquals(LicenseErrorCode.KEY_STILL_REQUIRED, materialError.getErrorCode());
+
+        ObjectNode licenseAsTrust = single(entry("promoted-trust", "trust", licenseKey));
+        LicenseException promotedError = Assertions.assertThrows(LicenseException.class,
+                () -> current.requireSafeReplacement(LicenseTrustStore.parse(bytes(licenseAsTrust)),
+                        Collections.emptyList(), Collections.emptySet(), Collections.emptySet()));
+        Assertions.assertEquals(LicenseErrorCode.KEY_STILL_REQUIRED, promotedError.getErrorCode());
+    }
+
+    @Test
     void digestDependsOnKeysNotManifestFormatting() throws Exception {
         ObjectNode manifest = manifest();
         ObjectNode reordered = JSON.createObjectNode();

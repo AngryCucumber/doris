@@ -14,6 +14,7 @@ if sys.version_info < (3, 9):
 
 import argparse
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import hashlib
 import io
@@ -24,12 +25,14 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import xml.etree.ElementTree as ET
 import zipfile
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 UI_AUDIT_FILES = {"legal/manifest.json", "legal/components.json", "legal/sbom.cdx.json"}
+MAX_WORKERS = min(16, (os.cpu_count() or 4) * 2)
 
 
 def digest(data):
@@ -92,6 +95,11 @@ def inventory_java_package(package, destination):
     archives = {}
     occurrences = []
     cache = Path.home() / ".m2/repository"
+    cache_resolved = cache.resolve()
+    pom_cache = {}
+    pom_lock = threading.Lock()
+    written_notices = set()
+    notice_lock = threading.Lock()
 
     def nested_occurrences(item, location, component, depth):
         if depth > 8:
@@ -121,24 +129,39 @@ def inventory_java_package(package, destination):
         identity = ":".join(parts)
         if identity in seen or len(seen) >= 20:
             return [], [f"Cyclic/deep parent POM: {identity}"]
+        with pom_lock:
+            cached = pom_cache.get(identity)
+        if cached is not None:
+            return cached
         seen.add(identity)
         path = cache / group.replace(".", "/") / artifact / version / f"{artifact}-{version}.pom"
-        if not path.resolve().is_relative_to(cache.resolve()) or not path.is_file():
-            return [], [f"Parent POM unavailable offline: {identity}"]
-        return pom_licenses(path.read_bytes(), "local Maven cache: " + identity, seen)
+        if not path.resolve().is_relative_to(cache_resolved) or not path.is_file():
+            result = ([], [f"Parent POM unavailable offline: {identity}"])
+        else:
+            result = pom_licenses(path.read_bytes(), "local Maven cache: " + identity, seen)
+        with pom_lock:
+            pom_cache[identity] = result
+        return result
 
-    def inspect(data, location, component, depth=0):
+    def write_notice_once(body_hash, body):
+        relative = "notices/" + body_hash + ".txt"
+        with notice_lock:
+            if body_hash in written_notices:
+                return relative
+            written_notices.add(body_hash)
+        (destination / relative).write_bytes(body)
+        return relative
+
+    def scan_archive(data, location, depth=0, precomputed_hash=None, local_archives=None):
         if depth > 8:
             raise ValueError(f"Excessive nested JAR depth: {location}")
-        identity = digest(data)
-        occurrences.append({"path": location, "component": component, "sha256": identity, "depth": depth})
-        if identity in archives:
-            nested_occurrences(archives[identity], location, component, depth)
-            return
+        identity = precomputed_hash or digest(data)
+        if identity in local_archives:
+            return identity
         item = {"sha256": identity, "bytes": len(data), "examplePath": location,
                 "coordinates": [], "declaredLicenses": [], "notices": [], "nested": [],
                 "issues": [], "licenseReviewStatus": "unreviewed"}
-        archives[identity] = item
+        local_archives[identity] = item
         with zipfile.ZipFile(io.BytesIO(data)) as jar:
             for entry in jar.infolist():
                 name = entry.filename
@@ -146,8 +169,9 @@ def inventory_java_package(package, destination):
                     continue
                 if name.endswith(".jar"):
                     child = jar.read(entry)
-                    item["nested"].append({"path": name, "sha256": digest(child)})
-                    inspect(child, location + "!/" + name, component, depth + 1)
+                    child_hash = digest(child)
+                    item["nested"].append({"path": name, "sha256": child_hash})
+                    scan_archive(child, location + "!/" + name, depth + 1, child_hash, local_archives)
                 elif name.endswith("pom.properties") and "/maven/" in name:
                     properties = dict(re.findall(r"^(groupId|artifactId|version)\s*=\s*(.+)$",
                                                  jar.read(entry).decode("utf-8", errors="replace"), re.M))
@@ -162,22 +186,50 @@ def inventory_java_package(package, destination):
                     body = jar.read(entry)
                     if not body:
                         continue
-                    relative = "notices/" + digest(body) + ".txt"
-                    (destination / relative).write_bytes(body)
-                    item["notices"].append({"entry": name, "file": relative, "sha256": digest(body)})
+                    body_hash = digest(body)
+                    relative = write_notice_once(body_hash, body)
+                    item["notices"].append({"entry": name, "file": relative, "sha256": body_hash})
         if not item["declaredLicenses"]:
             item["issues"].append("No embedded/cached POM license declaration resolved")
         if not item["notices"]:
             item["issues"].append("No embedded license/notice text found")
+        return identity
 
     paths = sorted(package.rglob("*.jar"))
+    if not paths:
+        raise ValueError("No JAR files in package")
     for path in paths:
         if not path.resolve().is_relative_to(package):
             raise ValueError(f"External JAR symlink: {path}")
+
+    def hash_outer(path):
         relative = path.relative_to(package).as_posix()
-        inspect(path.read_bytes(), relative, relative.split("/")[0])
-    if not paths:
-        raise ValueError("No JAR files in package")
+        return relative, relative.split("/")[0], file_digest(path), path
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        outer_records = list(pool.map(hash_outer, paths))
+        unique_outer = []
+        seen_outer = set()
+        for relative, _, sha256, path in outer_records:
+            if sha256 not in seen_outer:
+                seen_outer.add(sha256)
+                unique_outer.append((relative, sha256, path))
+
+        def scan_outer(record):
+            relative, sha256, path = record
+            local_archives = {}
+            scan_archive(path.read_bytes(), relative, 0, sha256, local_archives)
+            return local_archives
+
+        scanned_maps = list(pool.map(scan_outer, unique_outer))
+
+    for local_archives in scanned_maps:
+        for sha256, item in local_archives.items():
+            if sha256 not in archives:
+                archives[sha256] = item
+    for relative, component, sha256, _ in outer_records:
+        occurrences.append({"path": relative, "component": component, "sha256": sha256, "depth": 0})
+        nested_occurrences(archives[sha256], relative, component, 0)
     result = {"schemaVersion": 1, "package": package.name,
               "scope": "Java archives and embedded metadata; relationships describe JAR containment, not a complete runtime dependency graph. Native libraries and unlabelled shaded code require separate review.",
               "licenseReviewComplete": False, "networkUsed": False,
@@ -373,23 +425,31 @@ def check_ui(directory):
     paths = {entry["path"] for entry in manifest["files"]}
     if not required.issubset(paths):
         raise ValueError(f"Missing legal resources: {sorted(required - paths)}")
-    for entry in manifest["files"] + manifest["assets"]:
-        path = (root / entry["path"]).resolve()
+
+    def verify_entry(entry):
+        rel = entry["path"]
+        path = (root / rel).resolve()
         if not path.is_relative_to(root) or not path.is_file():
-            raise ValueError(f"Missing or unsafe resource: {entry['path']}")
+            raise ValueError(f"Missing or unsafe resource: {rel}")
         payload = path.read_bytes()
         if not payload or digest(payload) != entry["sha256"]:
-            raise ValueError(f"Resource hash mismatch: {entry['path']}")
-        if entry["path"].startswith("legal/") and b"<html" in payload[:1000].lower():
-            raise ValueError(f"HTML fallback instead of a legal resource: {entry['path']}")
+            raise ValueError(f"Resource hash mismatch: {rel}")
+        if rel.startswith("legal/") and b"<html" in payload[:1000].lower():
+            raise ValueError(f"HTML fallback instead of a legal resource: {rel}")
+        return (rel, payload) if rel.startswith("legal/") else (rel, None)
+
+    entries = manifest["files"] + manifest["assets"]
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        legal_payloads = {rel: payload for rel, payload in pool.map(verify_entry, entries) if payload is not None}
+
     actual_assets = {p.relative_to(root).as_posix() for p in root.rglob("*")
                      if p.is_file() and not p.relative_to(root).as_posix().startswith("legal/")}
     if actual_assets != {entry["path"] for entry in manifest["assets"]}:
         raise ValueError("UI assets differ from the reviewed bundle inventory")
     inputs = notice_files()
     for name, text in inputs["files"].items():
-        path = root / "legal" / name
-        if "legal/" + name not in paths or not path.is_file() or path.read_bytes() != text.encode("utf-8"):
+        rel = "legal/" + name
+        if rel not in paths or legal_payloads.get(rel) != text.encode("utf-8"):
             raise ValueError(f"Stale or omitted repository notice: {name}")
     current = inputs["metadata"]
     for key, value in current.items():
@@ -397,7 +457,7 @@ def check_ui(directory):
             raise ValueError(f"Stale product notices: {key}")
     if not manifest.get("components"):
         raise ValueError("Missing bundled component inventory")
-    components = json.loads(read_text(root / "legal/components.json"))
+    components = json.loads(legal_payloads["legal/components.json"].decode("utf-8"))
     if manifest["components"] != components:
         raise ValueError("Component inventory differs from the legal manifest")
     return manifest
@@ -411,7 +471,8 @@ def install_fe(destination, ui_dist=None):
     jar = destination / "lib" / f"mariadb-java-client-{jdbc['version']}.jar"
     if not jar.is_file():
         raise ValueError(f"Expected FE runtime dependency is missing: {jar}")
-    if digest(jar.read_bytes()) != jdbc["jarSha256"]:
+    jar_sha256 = file_digest(jar)
+    if jar_sha256 != jdbc["jarSha256"]:
         raise ValueError("FE MariaDB JAR differs from reviewed artifact; review its matching source")
     if ui_dist:
         check_ui(ui_dist)
@@ -430,7 +491,7 @@ def install_fe(destination, ui_dist=None):
         f"Source SHA256: {jdbc['sourceSha256']}\n"
         f"Source origin: {jdbc['sourceUrl']}\n"
         f"Runtime JAR: lib/{jar.name}\n"
-        f"JAR SHA256: {digest(jar.read_bytes())}\n\n"
+        f"JAR SHA256: {jar_sha256}\n\n"
         "The source archive includes the upstream build files. Retain the LGPL\n"
         "license and copyright notices when modifying the library. To replace the\n"
         "library, stop FE, back up the original JAR, install an interface-compatible\n"
@@ -441,28 +502,34 @@ def install_fe(destination, ui_dist=None):
         encoding="utf-8")
 
 
-def check_fe_jar(jar, ui_dist=None):
+def check_fe_jar(jar, ui_dist=None, ui_manifest=None):
     """Check build JARs directly, or customer JARs against an external UI inventory."""
-    with tempfile.TemporaryDirectory(prefix="massdb-ui-notices-") as directory:
-        target = Path(directory)
-        with zipfile.ZipFile(jar) as archive:
-            for entry in archive.infolist():
-                if not entry.filename.startswith("static/") or entry.is_dir():
-                    continue
-                path = (target / entry.filename[len("static/"):]).resolve()
-                if not path.is_relative_to(target):
-                    raise ValueError("Unsafe static resource path in FE JAR")
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(archive.read(entry))
-        if (target / "legal/manifest.json").is_file():
-            return check_ui(target)
-        if ui_dist is None:
+    with zipfile.ZipFile(jar) as archive:
+        static_entries = [entry for entry in archive.infolist()
+                          if entry.filename.startswith("static/") and not entry.is_dir()]
+        has_manifest = any(entry.filename == "static/legal/manifest.json" for entry in static_entries)
+        if has_manifest:
+            with tempfile.TemporaryDirectory(prefix="massdb-ui-notices-") as directory:
+                target = Path(directory)
+                for entry in static_entries:
+                    path = (target / entry.filename[len("static/"):]).resolve()
+                    if not path.is_relative_to(target):
+                        raise ValueError("Unsafe static resource path in FE JAR")
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(archive.read(entry))
+                return check_ui(target)
+        if ui_dist is None and ui_manifest is None:
             raise ValueError("Customer FE JAR verification requires --ui-dist with the reviewed build inventory")
-        manifest = check_ui(ui_dist)
+        manifest = ui_manifest if ui_manifest is not None else check_ui(ui_dist)
         expected = {row["path"]: row["sha256"] for row in manifest["files"] + manifest["assets"]
                     if row["path"] not in UI_AUDIT_FILES}
-        actual = {path.relative_to(target).as_posix(): digest(path.read_bytes())
-                  for path in target.rglob("*") if path.is_file()}
+        actual = {}
+        sentinel = Path("/massdb-static-root")
+        for entry in static_entries:
+            rel = entry.filename[len("static/"):]
+            if not (sentinel / rel).resolve().is_relative_to(sentinel):
+                raise ValueError("Unsafe static resource path in FE JAR")
+            actual[rel] = digest(archive.read(entry))
         if actual != expected:
             raise ValueError("Customer FE JAR differs from the reviewed runtime UI assets and notices")
         return manifest
@@ -519,7 +586,8 @@ def assemble_package(source, destination, audit, ui_dist, fe_directory=None, nat
         for state in ("log", "storage", "doris-meta"):
             if any(item.is_file() for item in (path / state).rglob("*")):
                 raise ValueError(f"Refusing to package runtime state: {path / state}")
-    check_fe_jar(components["fe"] / "lib/doris-fe.jar", ui_dist)
+    ui_manifest = check_ui(ui_dist)
+    check_fe_jar(components["fe"] / "lib/doris-fe.jar", ui_dist, ui_manifest=ui_manifest)
     data = metadata()
     inputs = notice_files()
     audit.mkdir(parents=True)
@@ -553,7 +621,7 @@ def assemble_package(source, destination, audit, ui_dist, fe_directory=None, nat
     for name in UI_AUDIT_FILES:
         (fe / name).unlink(missing_ok=True)
     customer_fe_jar(fe / "lib/doris-fe.jar")
-    check_fe_jar(fe / "lib/doris-fe.jar", ui_dist)
+    check_fe_jar(fe / "lib/doris-fe.jar", ui_dist, ui_manifest=ui_manifest)
     (destination / "LICENSE.txt").write_text(
         "MassDB SQL license scope\n\n"
         "Company-owned code not already licensed under other terms is covered by\n"
@@ -581,28 +649,48 @@ def assemble_package(source, destination, audit, ui_dist, fe_directory=None, nat
         "FE 登录前后均可打开版权与开源声明页。仅分发某一组件时须携带其适用声明及源码材料。\n"
         "调试符号和构建审阅记录单独保存，不是运行依赖。\n\n" +
         read_text(ROOT / "dist/RELEASE-NOTES.txt"), encoding="utf-8")
+    precomputed_hashes = {}
     if native_evidence:
         evidence = json.loads(read_text(native_evidence))
         for item in evidence["binaries"].values():
             binary = (destination / item["binary"]).resolve()
-            if not binary.is_relative_to(destination) or file_digest(binary) != item["sha256"]:
+            if not binary.is_relative_to(destination) or not binary.is_file():
                 raise ValueError("Native evidence does not match the packaged binary")
-            if item.get("archiveExtractionReport"):
-                report = (source / item["archiveExtractionReport"]).resolve()
-                if not report.is_relative_to(source) or file_digest(report) != item["archiveExtractionReportSha256"]:
+            actual_sha = file_digest(binary)
+            if actual_sha != item["sha256"]:
+                raise ValueError("Native evidence does not match the packaged binary")
+            precomputed_hashes[binary] = actual_sha
+            report_rel = item.get("archiveExtractionReport")
+            if report_rel:
+                rel_spec = Path(report_rel)
+                if rel_spec.is_absolute() or ".." in rel_spec.parts:
+                    raise ValueError("Unsafe native extraction report path")
+                report = (source / rel_spec).resolve()
+                if (not report.is_relative_to(source) or not report.is_file()
+                        or file_digest(report) != item["archiveExtractionReportSha256"]):
                     raise ValueError("Native extraction report does not match its evidence")
-                saved = audit / item["archiveExtractionReport"]
+                saved = (audit / report.relative_to(source)).resolve()
+                if not saved.is_relative_to(audit):
+                    raise ValueError("Unsafe native extraction report audit destination")
                 saved.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(report, saved)
         shutil.copy2(native_evidence, audit / "NATIVE-LINK-EVIDENCE.json")
     inventory_java_package(destination, audit / "java")
-    hashes = []
+    regular_files = []
     for path in sorted(destination.rglob("*")):
         if path.is_symlink():
             if not path.exists() or not path.resolve().is_relative_to(destination):
                 raise ValueError(f"Unsafe or broken package symlink: {path}")
         elif path.is_file():
-            hashes.append(f"{file_digest(path)}  {path.relative_to(destination).as_posix()}\n")
+            regular_files.append(path)
+
+    def hash_package_file(path):
+        resolved = path.resolve()
+        sha = precomputed_hashes.get(resolved) or file_digest(path)
+        return f"{sha}  {path.relative_to(destination).as_posix()}\n"
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        hashes = list(pool.map(hash_package_file, regular_files))
     (audit / "SHA256SUMS").write_text("".join(hashes), encoding="utf-8")
     result = {"package": str(destination), "regularFiles": len(hashes), "symbolsArchivedBytes": symbol_bytes,
               "source": data, "approvedForExternalRelease": False, "nativeEvidenceChecked": bool(native_evidence)}

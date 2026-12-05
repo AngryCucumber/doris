@@ -138,6 +138,7 @@ public final class LicenseManager implements AutoCloseable {
     static final long SUSPECT_PERSIST_NANOS = TimeUnit.MINUTES.toNanos(5);
     private static final long PEER_CLOCK_CHECK_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(60);
     private static final long TRUST_CHECK_INTERVAL_NANOS = TimeUnit.HOURS.toNanos(1);
+    private static final long MEMBERSHIP_RECONCILE_NANOS = TimeUnit.SECONDS.toNanos(30);
     /**
      * How long a management caller waits for its turn on the license executors (review L7). Work still queued after
      * this is withdrawn and never runs, and the caller is answered NOT_SUBMITTED; work that has started is waited
@@ -239,6 +240,8 @@ public final class LicenseManager implements AutoCloseable {
     private final AtomicBoolean peerClockCheckRunning = new AtomicBoolean();
     private long nextTrustCheckNanos;
     private final AtomicBoolean trustCheckRunning = new AtomicBoolean();
+    private volatile boolean membershipDirty = true;
+    private volatile long nextMembershipRefreshNanos;
 
     public LicenseManager(Host host, boolean checkpoint) {
         this(host, checkpoint, LicenseClock.SYSTEM);
@@ -252,6 +255,7 @@ public final class LicenseManager implements AutoCloseable {
         nextProbeNanos = time.monotonicNanos();
         nextPeerClockCheckNanos = nextProbeNanos;
         nextTrustCheckNanos = nextProbeNanos;
+        nextMembershipRefreshNanos = nextProbeNanos;
         verification = checkpoint ? null : executor(2, "license-verification");
         mutations = checkpoint ? null : executor(1, "license-commit");
         snapshot = new LicenseSnapshot(UNINITIALIZED, null, null, null, 0, 0,
@@ -479,7 +483,7 @@ public final class LicenseManager implements AutoCloseable {
     }
 
     private synchronized LicenseManagementResult importReceipt(String fingerprint) throws LicenseManagementException {
-        if (fingerprint == null || !fingerprint.matches("[0-9a-f]{64}")) {
+        if (!LicenseText.isHex64(fingerprint)) {
             throw failure("LICENSE_INVALID_FINGERPRINT", 400, "NOT_SUBMITTED", null);
         }
         LicensePersistRecord pending = committedPendingApply;
@@ -502,11 +506,11 @@ public final class LicenseManager implements AutoCloseable {
     }
 
     private synchronized LicenseManagementResult repairReceipt(String id) throws LicenseManagementException {
+        UUID parsed = LicenseCodec.parseCanonicalUuid(id);
+        if (parsed == null) {
+            throw failure("LICENSE_INVALID_REPAIR_ID", 400, "NOT_SUBMITTED", null);
+        }
         try {
-            UUID parsed = UUID.fromString(id);
-            if (!parsed.toString().equals(id)) {
-                throw new IllegalArgumentException();
-            }
             LicensePersistRecord pending = committedPendingApply;
             if (pending != null) {
                 LicenseClockRepair.Receipt waiting = pending.clockState().getReceipts().get(parsed);
@@ -523,8 +527,6 @@ public final class LicenseManager implements AutoCloseable {
             body.put("repair_id", id);
             body.put("clock_epoch", receipt.getClockEpoch());
             return new LicenseManagementResult(200, body);
-        } catch (IllegalArgumentException | NullPointerException e) {
-            throw failure("LICENSE_INVALID_REPAIR_ID", 400, "NOT_SUBMITTED", null);
         } catch (IOException e) {
             throw failure("LICENSE_NOT_READY", 503, "UNKNOWN", null);
         }
@@ -817,10 +819,7 @@ public final class LicenseManager implements AutoCloseable {
         } catch (QueueWaitExceeded e) {
             throw new DdlException("LICENSE_MANAGEMENT_BUSY", ErrorCode.ERR_LICENSE_NOT_READY);
         } catch (InterruptedException e) {
-            future.cancel(false);
-            if (future instanceof Runnable) {
-                mutations.remove((Runnable) future);
-            }
+            cancelIfQueued(mutations, future);
             Thread.currentThread().interrupt();
             throw new DdlException("LICENSE_MEMBERSHIP_COMMIT_UNCERTAIN", ErrorCode.ERR_LICENSE_NOT_READY);
         } catch (CancellationException e) {
@@ -863,10 +862,7 @@ public final class LicenseManager implements AutoCloseable {
         } catch (QueueWaitExceeded e) {
             throw new IOException("License image snapshot queue is busy");
         } catch (InterruptedException e) {
-            future.cancel(false);
-            if (future instanceof Runnable) {
-                mutations.remove((Runnable) future);
-            }
+            cancelIfQueued(mutations, future);
             Thread.currentThread().interrupt();
             throw new IOException("License image snapshot completion is unavailable");
         } catch (CancellationException e) {
@@ -916,7 +912,15 @@ public final class LicenseManager implements AutoCloseable {
 
     /** Replay and image load only refresh the immutable view; they do not perform new member admission. */
     public void onMembershipChanged() {
+        membershipDirty = true;
         publish();
+    }
+
+    private static void cancelIfQueued(ThreadPoolExecutor executor, Future<?> future) {
+        future.cancel(false);
+        if (future instanceof Runnable) {
+            executor.remove((Runnable) future);
+        }
     }
 
     private LicenseManagementResult await(ThreadPoolExecutor executor, Future<LicenseManagementResult> future,
@@ -927,11 +931,7 @@ public final class LicenseManager implements AutoCloseable {
             throw failure("LICENSE_MANAGEMENT_BUSY", 429, "NOT_SUBMITTED", fingerprint);
         } catch (InterruptedException e) {
             // Interrupting the requester cannot prove that the journal did not commit.
-            future.cancel(false);
-            if (future instanceof Runnable) {
-                verification.remove((Runnable) future);
-                mutations.remove((Runnable) future);
-            }
+            cancelIfQueued(executor, future);
             Thread.currentThread().interrupt();
             throw failure("LICENSE_COMMIT_UNCERTAIN", 503, "UNKNOWN", fingerprint);
         } catch (CancellationException e) {
@@ -1140,6 +1140,8 @@ public final class LicenseManager implements AutoCloseable {
         }
         snapshot = replacement;
         published = new PublishedState(replacement, nextClock);
+        membershipDirty = false;
+        nextMembershipRefreshNanos = time.monotonicNanos() + MEMBERSHIP_RECONCILE_NANOS;
         appliedVersion = record.getVersion();
         verifiedState = restored;
     }
@@ -1272,6 +1274,8 @@ public final class LicenseManager implements AutoCloseable {
     private synchronized void publish() {
         snapshot = snapshot(imports, host.membership(), ready(), invalidSlots);
         published = new PublishedState(snapshot, clock);
+        membershipDirty = false;
+        nextMembershipRefreshNanos = time.monotonicNanos() + MEMBERSHIP_RECONCILE_NANOS;
     }
 
     private synchronized void publishUnavailable() {
@@ -1279,6 +1283,16 @@ public final class LicenseManager implements AutoCloseable {
         snapshot = snapshot(imports, new Membership(previous.getRegisteredFe(), previous.getRegisteredBe(),
                 previous.getMembershipVersion()), false, invalidSlots);
         published = new PublishedState(snapshot, clock);
+        membershipDirty = true;
+    }
+
+    private void maybePublish(boolean force) {
+        LicenseSnapshot current = snapshot;
+        if (force || membershipDirty || current.isLicenseReady() != ready()
+                || current.hasInvalidSlots() != invalidSlots
+                || time.monotonicNanos() - nextMembershipRefreshNanos >= 0) {
+            publish();
+        }
     }
 
     private static LicenseSnapshot snapshot(LicenseImportState state, Membership members,
@@ -1337,6 +1351,7 @@ public final class LicenseManager implements AutoCloseable {
         leader = true;
         bootstrapEligible = pristineBootstrap;
         recoveryComplete = true;
+        membershipDirty = true;
         suspectSinceNanos = Long.MIN_VALUE;
         if (repair != null) {
             repair.beginLeadership();
@@ -1461,12 +1476,16 @@ public final class LicenseManager implements AutoCloseable {
     }
 
     void maintenance() {
-        maintenance(probeInitialization());
+        maintenance(probeInitialization(), true);
     }
 
     private void maintenance(InitializationProof proof) {
+        maintenance(proof, false);
+    }
+
+    private void maintenance(InitializationProof proof, boolean forcePublish) {
         try {
-            publish();
+            maybePublish(forcePublish);
             reportClockState();
             observeClock();
             if (!leader || !host.isMaster() || uncertainCommit != null) {
@@ -1492,7 +1511,7 @@ public final class LicenseManager implements AutoCloseable {
             checkTrustDigests();
             persistClockSuspicion();
             if (ready()) {
-                if (!clock.isSuspect()) {
+                if (!clock.isSuspect() && imports.getPending() != null) {
                     LicenseImportPolicy.Prepared prepared = policy.prepareBaseActivation(imports, context());
                     if (prepared.requiresPersistence()) {
                         persist(committed.withImports(LicensePersistRecord.BASE, prepared.getToPersist(), false),

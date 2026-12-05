@@ -7,31 +7,16 @@
 
 package org.apache.doris.massdb.license;
 
-import com.fasterxml.jackson.core.JsonFactory;
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.core.StreamReadConstraints;
-import com.fasterxml.jackson.core.StreamReadFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.CodingErrorAction;
-import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
-import java.security.KeyFactory;
-import java.security.MessageDigest;
 import java.security.PublicKey;
-import java.security.Signature;
 import java.security.SignatureException;
-import java.security.spec.X509EncodedKeySpec;
 import java.util.Arrays;
-import java.util.Base64;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
@@ -51,52 +36,21 @@ public final class LicenseVerifier {
             "deployment_id", "license_id", "issuer", "customer_id", "edition", "issued_at", "not_before",
             "expires_at", "sequence", "features", "limits");
     private static final Set<String> LIMIT_FIELDS = fields("max_fe_nodes", "max_be_nodes");
-    private static final ObjectMapper JSON = new ObjectMapper(JsonFactory.builder()
-            .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
-            .streamReadConstraints(StreamReadConstraints.builder()
-                    .maxNestingDepth(8).maxDocumentLength(MAX_COMPACT_LENGTH)
-                    .maxNumberLength(20).maxStringLength(4096).maxNameLength(128).build())
-            .build());
+    private static final ObjectMapper JSON = LicenseCodec.strictMapper(8, MAX_COMPACT_LENGTH, 4096, 128);
 
     private final Map<String, PublicKey> trustedKeys;
 
     /** Copies keys into JCA keys, so later caller mutations cannot change the trust set. */
     public LicenseVerifier(Map<String, PublicKey> trustedKeys) {
-        if (trustedKeys == null) {
-            throw new IllegalArgumentException("Trusted license keys must be provided");
-        }
-        Map<String, PublicKey> copy = new HashMap<>();
-        try {
-            KeyFactory keyFactory = KeyFactory.getInstance("Ed25519");
-            for (Map.Entry<String, PublicKey> entry : trustedKeys.entrySet()) {
-                if (!isBoundedText(entry.getKey(), MAX_KEY_ID_LENGTH, true) || entry.getValue() == null
-                        || entry.getValue().getEncoded() == null) {
-                    throw new IllegalArgumentException("Invalid trusted license key configuration");
-                }
-                PublicKey key = keyFactory.generatePublic(new X509EncodedKeySpec(entry.getValue().getEncoded()));
-                copy.put(entry.getKey(), key);
-            }
-        } catch (GeneralSecurityException e) {
-            throw new IllegalArgumentException("Invalid trusted license key configuration");
-        }
-        this.trustedKeys = Collections.unmodifiableMap(copy);
+        this.trustedKeys = LicenseCodec.copyEd25519Keys(trustedKeys,
+                "Trusted license keys must be provided", "Invalid trusted license key configuration");
     }
 
     /** Verifies signed claims without consulting wall time, deployment identity, or mutable state. */
     public LicenseDocument verify(String compact) throws LicenseException {
-        if (compact == null || compact.isEmpty()) {
-            throw new LicenseException(LicenseErrorCode.INVALID_COMPACT);
-        }
-        if (compact.length() > MAX_COMPACT_LENGTH) {
-            throw new LicenseException(LicenseErrorCode.INPUT_TOO_LARGE);
-        }
-        for (int i = 0; i < compact.length(); i++) {
-            if (compact.charAt(i) > 127) {
-                throw new LicenseException(LicenseErrorCode.INVALID_COMPACT);
-            }
-        }
-        String[] segments = compact.split("\\.", -1);
-        if (segments.length != 3 || segments[0].isEmpty() || segments[1].isEmpty() || segments[2].isEmpty()) {
+        requireBoundedAscii(compact);
+        String[] segments = LicenseCodec.splitCompactJws(compact);
+        if (segments == null) {
             throw new LicenseException(LicenseErrorCode.INVALID_COMPACT);
         }
         byte[] headerBytes = decode(segments[0]);
@@ -117,10 +71,7 @@ public final class LicenseVerifier {
             throw new LicenseException(LicenseErrorCode.UNTRUSTED_KEY);
         }
         try {
-            Signature verifier = Signature.getInstance("Ed25519");
-            verifier.initVerify(key);
-            verifier.update((segments[0] + "." + segments[1]).getBytes(StandardCharsets.US_ASCII));
-            if (!verifier.verify(signatureBytes)) {
+            if (!LicenseCodec.verifyEd25519(key, segments[0], segments[1], signatureBytes)) {
                 throw new LicenseException(LicenseErrorCode.INVALID_SIGNATURE);
             }
         } catch (SignatureException e) {
@@ -143,14 +94,9 @@ public final class LicenseVerifier {
         if (!"MassDB SQL".equals(text(claims, "product", MAX_CLAIM_LENGTH, LicenseErrorCode.INVALID_CLAIMS))) {
             throw new LicenseException(LicenseErrorCode.INVALID_CLAIMS);
         }
-        String deployment = text(claims, "deployment_id", 36, LicenseErrorCode.INVALID_CLAIMS);
-        UUID deploymentId;
-        try {
-            deploymentId = UUID.fromString(deployment);
-        } catch (IllegalArgumentException e) {
-            throw new LicenseException(LicenseErrorCode.INVALID_CLAIMS);
-        }
-        if (!deploymentId.toString().equals(deployment)) {
+        UUID deploymentId = LicenseCodec.parseCanonicalUuid(
+                text(claims, "deployment_id", 36, LicenseErrorCode.INVALID_CLAIMS));
+        if (deploymentId == null) {
             throw new LicenseException(LicenseErrorCode.INVALID_CLAIMS);
         }
         long issuedAt = number(claims, "issued_at", 0, MAX_EPOCH_SECOND);
@@ -170,7 +116,7 @@ public final class LicenseVerifier {
         }
         Set<String> features = new LinkedHashSet<>();
         for (JsonNode feature : featureList) {
-            if (!feature.isTextual() || !isBoundedText(feature.textValue(), MAX_FEATURE_LENGTH, true)
+            if (!feature.isTextual() || !LicenseText.matches(feature.textValue(), MAX_FEATURE_LENGTH, true)
                     || !features.add(feature.textValue())) {
                 throw new LicenseException(LicenseErrorCode.INVALID_CLAIMS);
             }
@@ -183,39 +129,29 @@ public final class LicenseVerifier {
                 keyId, fingerprint, issuedAt, notBefore, expiresAt, sequence, maxFeNodes, maxBeNodes, features);
     }
 
-    private static byte[] decode(String segment) throws LicenseException {
-        for (int i = 0; i < segment.length(); i++) {
-            char c = segment.charAt(i);
-            if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9')
-                    && c != '-' && c != '_') {
-                throw new LicenseException(LicenseErrorCode.INVALID_BASE64URL);
-            }
+    private static void requireBoundedAscii(String compact) throws LicenseException {
+        if (compact == null || compact.isEmpty()) {
+            throw new LicenseException(LicenseErrorCode.INVALID_COMPACT);
         }
+        if (compact.length() > MAX_COMPACT_LENGTH) {
+            throw new LicenseException(LicenseErrorCode.INPUT_TOO_LARGE);
+        }
+        if (!LicenseCodec.isAscii(compact)) {
+            throw new LicenseException(LicenseErrorCode.INVALID_COMPACT);
+        }
+    }
+
+    private static byte[] decode(String segment) throws LicenseException {
         try {
-            byte[] bytes = Base64.getUrlDecoder().decode(segment);
-            if (!Base64.getUrlEncoder().withoutPadding().encodeToString(bytes).equals(segment)) {
-                throw new LicenseException(LicenseErrorCode.INVALID_BASE64URL);
-            }
-            return bytes;
+            return LicenseCodec.decodeCanonicalBase64Url(segment);
         } catch (IllegalArgumentException e) {
             throw new LicenseException(LicenseErrorCode.INVALID_BASE64URL);
         }
     }
 
     private static JsonNode parseObject(byte[] bytes) throws LicenseException {
-        String json;
         try {
-            json = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
-        } catch (CharacterCodingException e) {
-            throw new LicenseException(LicenseErrorCode.INVALID_JSON);
-        }
-        try (JsonParser parser = JSON.createParser(json)) {
-            JsonNode node = JSON.readTree(parser);
-            if (node == null || !node.isObject() || parser.nextToken() != null) {
-                throw new LicenseException(LicenseErrorCode.INVALID_JSON);
-            }
-            return node;
+            return LicenseCodec.parseStrictObject(JSON, bytes);
         } catch (IOException e) {
             throw new LicenseException(LicenseErrorCode.INVALID_JSON);
         }
@@ -223,14 +159,8 @@ public final class LicenseVerifier {
 
     private static void requireFields(JsonNode object, Set<String> expected, LicenseErrorCode errorCode)
             throws LicenseException {
-        if (object == null || !object.isObject() || object.size() != expected.size()) {
+        if (!LicenseCodec.hasExactFields(object, expected)) {
             throw new LicenseException(errorCode);
-        }
-        Iterator<String> names = object.fieldNames();
-        while (names.hasNext()) {
-            if (!expected.contains(names.next())) {
-                throw new LicenseException(errorCode);
-            }
         }
     }
 
@@ -250,37 +180,17 @@ public final class LicenseVerifier {
             throws LicenseException {
         JsonNode value = object.get(name);
         boolean identifier = "kid".equals(name) || "license_id".equals(name);
-        if (value == null || !value.isTextual() || !isBoundedText(value.textValue(), maximum, identifier)) {
+        if (value == null || !value.isTextual() || !LicenseText.matches(value.textValue(), maximum, identifier)) {
             throw new LicenseException(errorCode);
         }
         return value.textValue();
     }
 
-    private static boolean isBoundedText(String value, int maximum, boolean identifier) {
-        return LicenseText.matches(value, maximum, identifier);
-    }
-
     /** Raw-byte identity for already committed receipts; it does not establish authenticity. */
     public static String fingerprint(String compact) throws LicenseException {
-        if (compact == null || compact.isEmpty()) {
-            throw new LicenseException(LicenseErrorCode.INVALID_COMPACT);
-        }
-        if (compact.length() > MAX_COMPACT_LENGTH) {
-            throw new LicenseException(LicenseErrorCode.INPUT_TOO_LARGE);
-        }
-        for (int i = 0; i < compact.length(); i++) {
-            if (compact.charAt(i) > 127) {
-                throw new LicenseException(LicenseErrorCode.INVALID_COMPACT);
-            }
-        }
+        requireBoundedAscii(compact);
         try {
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(compact.getBytes(StandardCharsets.US_ASCII));
-            StringBuilder result = new StringBuilder(digest.length * 2);
-            for (byte value : digest) {
-                result.append(Character.forDigit((value & 0xff) >>> 4, 16));
-                result.append(Character.forDigit(value & 0x0f, 16));
-            }
-            return result.toString();
+            return LicenseCodec.sha256HexAscii(compact);
         } catch (GeneralSecurityException e) {
             throw new LicenseException(LicenseErrorCode.VERIFICATION_UNAVAILABLE);
         }

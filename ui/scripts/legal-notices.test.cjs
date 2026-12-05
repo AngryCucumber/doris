@@ -87,7 +87,11 @@ test('index.html finds the application root for route-named databases and proxy 
             expect(prefix + '/QueryProfile/0123abcd', 'is one profile');
         }
         assert.equal(appRoot(html, '/'), '/');
+        assert.equal(appRoot(html, '/doris/'), '/doris/', 'root proxy prefix with trailing slash stays intact');
+        assert.equal(appRoot(html, '/System/Playground/team/License'), '/System/Playground/team/',
+            'proxy prefix containing System and Playground resolves to License root');
         assert.equal(appRoot(html, '/a/b/c/d/e'), '/a/b/c/d/', 'unknown paths keep the upstream rule');
+        assert.ok(html.indexOf('<head>') < html.indexOf('<script>'), 'inline base script must be inside <head>');
     }
 });
 

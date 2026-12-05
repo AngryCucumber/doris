@@ -25,6 +25,7 @@ import org.apache.doris.massdb.license.LicenseSqlRedactor;
 import org.apache.doris.plugin.DialectConverterPlugin;
 import org.apache.doris.plugin.PluginMgr;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.SqlModeHelper;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -50,6 +51,10 @@ public class SqlDialectHelper {
         String convertedStmt = originStmt;
         @Nullable Dialect sqlDialect = Dialect.getByName(sessionVariable.getSqlDialect());
         if (sqlDialect != null && sqlDialect != Dialect.DORIS) {
+            if (LicenseSqlRedactor.requiresNativeParser(originStmt,
+                    (sessionVariable.getSqlMode() & SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES) != 0)) {
+                return originStmt;
+            }
             PluginMgr pluginMgr = Env.getCurrentEnv().getPluginMgr();
             List<DialectConverterPlugin> plugins = pluginMgr.getActiveDialectPluginList(sqlDialect);
             for (DialectConverterPlugin plugin : plugins) {

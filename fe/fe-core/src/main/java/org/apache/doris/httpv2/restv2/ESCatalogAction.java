@@ -44,8 +44,6 @@ import org.springframework.web.bind.annotation.RestController;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.util.Map;
-import java.util.function.BiFunction;
-import java.util.stream.Collectors;
 
 @RestController
 @RequestMapping("/rest/v2/api/es_catalog")
@@ -54,9 +52,23 @@ public class ESCatalogAction extends RestBaseController {
     private static final Logger LOG = LogManager.getLogger(ESCatalogAction.class);
     private static final String CATALOG = "catalog";
     private static final String TABLE = "table";
+    private static final int MAX_SEARCH_BODY_CHARS = 16 * 1024 * 1024;
+
+    @FunctionalInterface
+    private interface EsAction {
+        String run(EsExternalCatalog esExternalCatalog, String tableName, String body);
+    }
+
+    private static final class BodyTooLargeException extends IOException {
+        private static final long serialVersionUID = 1L;
+
+        private BodyTooLargeException() {
+            super("request body exceeds maximum allowed size");
+        }
+    }
 
     private Object handleRequest(HttpServletRequest request, HttpServletResponse response,
-            boolean protectedRead, BiFunction<EsExternalCatalog, String, String> action) {
+            boolean protectedRead, EsAction action) {
         if (Config.enable_all_http_auth) {
             executeCheckPassword(request, response);
         }
@@ -86,9 +98,19 @@ public class ESCatalogAction extends RestBaseController {
         if (!(catalog instanceof EsExternalCatalog)) {
             return ResponseEntityBuilder.badRequest("unknown ES Catalog: " + catalogName);
         }
+        String body = null;
+        if (protectedRead) {
+            try {
+                body = getRequestBody(request);
+            } catch (BodyTooLargeException e) {
+                return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body(e.getMessage());
+            } catch (IOException e) {
+                return ResponseEntityBuilder.okWithCommonError(e.getMessage());
+            }
+        }
         EsExternalCatalog esExternalCatalog = (EsExternalCatalog) catalog;
         esExternalCatalog.makeSureInitialized();
-        String result = action.apply(esExternalCatalog, tableName);
+        String result = action.run(esExternalCatalog, tableName, body);
         ObjectNode jsonResult = JsonUtil.parseObject(result);
 
         resultMap.put("catalog", catalogName);
@@ -116,24 +138,27 @@ public class ESCatalogAction extends RestBaseController {
 
     @RequestMapping(path = "/get_mapping", method = RequestMethod.GET)
     public Object getMapping(HttpServletRequest request, HttpServletResponse response) {
-        return handleRequest(request, response, false, (esExternalCatalog, tableName) ->
+        return handleRequest(request, response, false, (esExternalCatalog, tableName, body) ->
             esExternalCatalog.getEsRestClient().getMapping(tableName));
     }
 
     @RequestMapping(path = "/search", method = RequestMethod.POST)
     public Object search(HttpServletRequest request, HttpServletResponse response) {
-        String body;
-        try {
-            body = getRequestBody(request);
-        } catch (IOException e) {
-            return ResponseEntityBuilder.okWithCommonError(e.getMessage());
-        }
-        return handleRequest(request, response, true, (esExternalCatalog, tableName) ->
+        return handleRequest(request, response, true, (esExternalCatalog, tableName, body) ->
             esExternalCatalog.getEsRestClient().searchIndex(tableName, body));
     }
 
     private String getRequestBody(HttpServletRequest request) throws IOException {
         BufferedReader reader = request.getReader();
-        return reader.lines().collect(Collectors.joining(System.lineSeparator()));
+        StringBuilder builder = new StringBuilder();
+        char[] buffer = new char[8192];
+        int read;
+        while ((read = reader.read(buffer)) != -1) {
+            if (builder.length() + read > MAX_SEARCH_BODY_CHARS) {
+                throw new BodyTooLargeException();
+            }
+            builder.append(buffer, 0, read);
+        }
+        return builder.toString();
     }
 }

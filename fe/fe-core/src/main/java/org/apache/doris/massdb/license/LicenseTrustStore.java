@@ -7,23 +7,16 @@
 
 package org.apache.doris.massdb.license;
 
-import com.fasterxml.jackson.core.JsonFactory;
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.core.StreamReadConstraints;
-import com.fasterxml.jackson.core.StreamReadFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.MessageDigest;
 import java.security.PublicKey;
-import java.security.Signature;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -70,11 +63,7 @@ public final class LicenseTrustStore {
     private static final int MAX_MANIFEST_BYTES = 65536;
     private static final byte[] ED25519_PREFIX = {0x30, 0x2a, 0x30, 0x05, 0x06, 0x03,
             0x2b, 0x65, 0x70, 0x03, 0x21, 0x00};
-    private static final ObjectMapper JSON = new ObjectMapper(JsonFactory.builder()
-            .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
-            .streamReadConstraints(StreamReadConstraints.builder().maxNestingDepth(5)
-                    .maxDocumentLength(65536).maxNumberLength(20).maxStringLength(256)
-                    .maxNameLength(32).build()).build());
+    private static final ObjectMapper JSON = LicenseCodec.strictMapper(5, MAX_MANIFEST_BYTES, 256, 32);
 
     private final Map<Purpose, Map<String, PublicKey>> keys;
 
@@ -88,19 +77,11 @@ public final class LicenseTrustStore {
 
     /** Bounded UTF-8 manifest; malformed configuration exposes no input or provider exception. */
     public static LicenseTrustStore parse(byte[] manifest) throws LicenseException {
-        if (manifest == null || manifest.length == 0 || manifest.length > 65536) {
+        if (manifest == null || manifest.length == 0 || manifest.length > MAX_MANIFEST_BYTES) {
             throw invalid();
         }
         try {
-            String text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(manifest)).toString();
-            JsonNode root;
-            try (JsonParser parser = JSON.createParser(text)) {
-                root = JSON.readTree(parser);
-                if (parser.nextToken() != null) {
-                    throw invalid();
-                }
-            }
+            JsonNode root = LicenseCodec.parseStrictObject(JSON, manifest);
             fields(root, "schema_version", "keys");
             if (!root.get("schema_version").isIntegralNumber() || !root.get("schema_version").canConvertToInt()
                     || root.get("schema_version").intValue() != 1) {
@@ -125,12 +106,11 @@ public final class LicenseTrustStore {
                 }
                 Purpose purpose = purpose(entry.get("purpose").textValue());
                 String encoded = entry.get("public_key_spki").textValue();
-                if (encoded == null || !encoded.matches("[A-Za-z0-9_-]{59}")) {
+                if (encoded == null || encoded.length() != 59) {
                     throw invalid();
                 }
-                byte[] bytes = Base64.getUrlDecoder().decode(encoded);
-                if (bytes.length != 44 || !Arrays.equals(ED25519_PREFIX, Arrays.copyOf(bytes, 12))
-                        || !Base64.getUrlEncoder().withoutPadding().encodeToString(bytes).equals(encoded)) {
+                byte[] bytes = LicenseCodec.decodeCanonicalBase64Url(encoded);
+                if (bytes.length != 44 || !Arrays.equals(ED25519_PREFIX, Arrays.copyOf(bytes, 12))) {
                     throw invalid();
                 }
                 Purpose previous = keyPurposes.put(encoded, purpose);
@@ -179,13 +159,12 @@ public final class LicenseTrustStore {
         }
         String text;
         try {
-            text = StandardCharsets.US_ASCII.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(compact)).toString().trim();
-        } catch (java.nio.charset.CharacterCodingException e) {
+            text = LicenseCodec.decodeStrictAscii(compact).trim();
+        } catch (IOException e) {
             throw invalid();
         }
-        String[] segments = text.split("\\.", -1);
-        if (segments.length != 3) {
+        String[] segments = LicenseCodec.splitCompactJws(text);
+        if (segments == null) {
             throw invalid();
         }
         byte[] header = decodeSegment(segments[0]);
@@ -195,7 +174,7 @@ public final class LicenseTrustStore {
             throw new LicenseException(LicenseErrorCode.INVALID_SIGNATURE);
         }
         try {
-            JsonNode headerNode = readObject(header);
+            JsonNode headerNode = LicenseCodec.parseStrictObject(JSON, header);
             fields(headerNode, "alg", "typ", "kid");
             if (!"Ed25519".equals(headerNode.get("alg").textValue())
                     || !SIGNED_MANIFEST_TYPE.equals(headerNode.get("typ").textValue())) {
@@ -209,13 +188,10 @@ public final class LicenseTrustStore {
             if (signer == null) {
                 throw new LicenseException(LicenseErrorCode.UNTRUSTED_KEY);
             }
-            Signature verifier = Signature.getInstance("Ed25519");
-            verifier.initVerify(signer);
-            verifier.update((segments[0] + "." + segments[1]).getBytes(StandardCharsets.US_ASCII));
-            if (!verifier.verify(signature)) {
+            if (!LicenseCodec.verifyEd25519(signer, segments[0], segments[1], signature)) {
                 throw new LicenseException(LicenseErrorCode.INVALID_SIGNATURE);
             }
-            JsonNode claims = readObject(payload);
+            JsonNode claims = LicenseCodec.parseStrictObject(JSON, payload);
             fields(claims, "schema_version", "issued_at", "sequence", "keys");
             for (String name : new String[] {"schema_version", "issued_at", "sequence"}) {
                 JsonNode value = claims.get(name);
@@ -254,29 +230,10 @@ public final class LicenseTrustStore {
     }
 
     private static byte[] decodeSegment(String segment) throws LicenseException {
-        if (segment.isEmpty() || !segment.matches("[A-Za-z0-9_-]+")) {
-            throw invalid();
-        }
         try {
-            byte[] decoded = Base64.getUrlDecoder().decode(segment);
-            if (!Base64.getUrlEncoder().withoutPadding().encodeToString(decoded).equals(segment)) {
-                throw invalid();
-            }
-            return decoded;
+            return LicenseCodec.decodeCanonicalBase64Url(segment);
         } catch (IllegalArgumentException e) {
             throw invalid();
-        }
-    }
-
-    private static JsonNode readObject(byte[] bytes) throws IOException, LicenseException {
-        String text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
-        try (JsonParser parser = JSON.createParser(text)) {
-            JsonNode node = JSON.readTree(parser);
-            if (node == null || !node.isObject() || parser.nextToken() != null) {
-                throw invalid();
-            }
-            return node;
         }
     }
 
@@ -325,20 +282,12 @@ public final class LicenseTrustStore {
             }
         }
         Collections.sort(entries);
-        try {
-            MessageDigest sha = MessageDigest.getInstance("SHA-256");
-            for (String entry : entries) {
-                sha.update(entry.getBytes(StandardCharsets.UTF_8));
-                sha.update((byte) 0);
-            }
-            StringBuilder result = new StringBuilder(64);
-            for (byte value : sha.digest()) {
-                result.append(Character.forDigit((value >>> 4) & 15, 16)).append(Character.forDigit(value & 15, 16));
-            }
-            return result.toString();
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException("JDK SHA-256 unavailable", e);
+        MessageDigest sha = LicenseCodec.sha256Digest();
+        for (String entry : entries) {
+            sha.update(entry.getBytes(StandardCharsets.UTF_8));
+            sha.update((byte) 0);
         }
+        return LicenseCodec.toHex(sha.digest());
     }
 
     private static String encode(PublicKey key) {
@@ -363,18 +312,24 @@ public final class LicenseTrustStore {
         if (replacement == null || retained == null || archivedLicenseKeys == null || archivedRepairKeys == null) {
             throw invalid();
         }
-        // A key identifier never silently changes meaning during an overlap upgrade.
+        // A key identifier or key value never silently changes meaning across any purpose during an upgrade.
         for (Purpose purpose : Purpose.values()) {
             for (Map.Entry<String, PublicKey> old : getKeys(purpose).entrySet()) {
                 PublicKey next = replacement.getKeys(purpose).get(old.getKey());
-                Purpose other = purpose == Purpose.LICENSE ? Purpose.TIME_REPAIR : Purpose.LICENSE;
-                if (replacement.getKeys(other).containsKey(old.getKey())
-                        || (next != null && !Arrays.equals(old.getValue().getEncoded(), next.getEncoded()))) {
+                if (next != null && !Arrays.equals(old.getValue().getEncoded(), next.getEncoded())) {
                     throw new LicenseException(LicenseErrorCode.KEY_STILL_REQUIRED);
                 }
-                for (PublicKey otherKey : replacement.getKeys(other).values()) {
-                    if (Arrays.equals(old.getValue().getEncoded(), otherKey.getEncoded())) {
+                for (Purpose other : Purpose.values()) {
+                    if (other == purpose) {
+                        continue;
+                    }
+                    if (replacement.getKeys(other).containsKey(old.getKey())) {
                         throw new LicenseException(LicenseErrorCode.KEY_STILL_REQUIRED);
+                    }
+                    for (PublicKey otherKey : replacement.getKeys(other).values()) {
+                        if (Arrays.equals(old.getValue().getEncoded(), otherKey.getEncoded())) {
+                            throw new LicenseException(LicenseErrorCode.KEY_STILL_REQUIRED);
+                        }
                     }
                 }
             }
@@ -410,13 +365,8 @@ public final class LicenseTrustStore {
     }
 
     private static void fields(JsonNode object, String... names) throws LicenseException {
-        if (object == null || !object.isObject() || object.size() != names.length) {
+        if (!LicenseCodec.hasExactFields(object, names)) {
             throw invalid();
-        }
-        for (String name : names) {
-            if (!object.has(name)) {
-                throw invalid();
-            }
         }
     }
 

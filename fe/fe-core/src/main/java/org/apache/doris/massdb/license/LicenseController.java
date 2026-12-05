@@ -18,13 +18,10 @@ import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.system.Frontend;
 
-import com.fasterxml.jackson.core.JsonFactory;
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.core.StreamReadConstraints;
-import com.fasterxml.jackson.core.StreamReadFeature;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.net.HostAndPort;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.apache.http.Header;
@@ -54,21 +51,17 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
-import java.nio.ByteBuffer;
-import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Bounded management adapter. Certificate bodies and credentials are never included in diagnostic messages. */
@@ -84,11 +77,7 @@ public class LicenseController extends RestBaseController {
     private static final Logger LOG = LogManager.getLogger(LicenseController.class);
     private static final LicenseFeCompatibility.DiagnosticLimiter TLS_DIAGNOSTICS =
             new LicenseFeCompatibility.DiagnosticLimiter();
-    private static final ObjectMapper JSON = new ObjectMapper(JsonFactory.builder()
-            .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
-            .streamReadConstraints(StreamReadConstraints.builder().maxNestingDepth(16)
-                    .maxDocumentLength(MAX_RESPONSE_BYTES).maxStringLength(MAX_BODY_BYTES)
-                    .maxNumberLength(20).maxNameLength(128).build()).build());
+    private static final ObjectMapper JSON = LicenseCodec.strictMapper(16, MAX_RESPONSE_BYTES, MAX_BODY_BYTES, 128);
 
     @GetMapping
     public ResponseEntity<?> status(HttpServletRequest request, HttpServletResponse response) {
@@ -303,7 +292,7 @@ public class LicenseController extends RestBaseController {
             if (header == null || header.length() > 16 * 1024 || !header.regionMatches(true, 0, "Basic ", 0, 6)) {
                 throw new IllegalArgumentException();
             }
-            String decoded = decodeUtf8(Base64.getDecoder().decode(header.substring(6)));
+            String decoded = LicenseCodec.decodeStrictUtf8(Base64.getDecoder().decode(header.substring(6)));
             int separator = decoded.indexOf(':');
             if (separator < 1 || decoded.indexOf('\0') >= 0) {
                 throw new IllegalArgumentException();
@@ -360,15 +349,56 @@ public class LicenseController extends RestBaseController {
         if (origin != null || cookie) {
             try {
                 URI uri = new URI(origin == null ? "" : origin);
-                int port = uri.getPort() == -1 ? ("https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80) : uri.getPort();
+                int port = uri.getPort() == -1 ? defaultPort(uri.getScheme()) : uri.getPort();
                 if (uri.getHost() == null || uri.getUserInfo() != null || uri.getQuery() != null
-                        || uri.getFragment() != null || (uri.getPath() != null && !uri.getPath().isEmpty())
-                        || !request.getScheme().equalsIgnoreCase(uri.getScheme())
-                        || !request.getServerName().equalsIgnoreCase(uri.getHost())
-                        || request.getServerPort() != port) {
+                        || uri.getFragment() != null || (uri.getPath() != null && !uri.getPath().isEmpty())) {
                     throw new CsrfFailure();
                 }
-            } catch (java.net.URISyntaxException e) {
+                String expectedScheme = request.getScheme();
+                String expectedHost = request.getServerName();
+                int expectedPort = request.getServerPort();
+                boolean hasProxyHeaders = request.getHeader("X-Forwarded-Proto") != null
+                        || request.getHeader("X-Forwarded-Host") != null
+                        || request.getHeader("X-Forwarded-Port") != null;
+                if (hasProxyHeaders) {
+                    String proto = firstHeaderValue(request.getHeader("X-Forwarded-Proto"));
+                    if (proto != null) {
+                        if (!"http".equalsIgnoreCase(proto) && !"https".equalsIgnoreCase(proto)) {
+                            throw new CsrfFailure();
+                        }
+                        expectedScheme = proto;
+                        expectedPort = defaultPort(expectedScheme);
+                    }
+                    String forwardedHost = firstHeaderValue(request.getHeader("X-Forwarded-Host"));
+                    boolean explicitHostPort = false;
+                    if (forwardedHost != null) {
+                        HostAndPort hostPort = HostAndPort.fromString(forwardedHost).requireBracketsForIPv6();
+                        if (hostPort.getHost().isEmpty()) {
+                            throw new CsrfFailure();
+                        }
+                        expectedHost = hostPort.getHost();
+                        if (hostPort.hasPort()) {
+                            expectedPort = hostPort.getPort();
+                            explicitHostPort = true;
+                        } else {
+                            expectedPort = defaultPort(expectedScheme);
+                        }
+                    }
+                    String forwardedPort = firstHeaderValue(request.getHeader("X-Forwarded-Port"));
+                    if (forwardedPort != null && !explicitHostPort) {
+                        int parsed = parsePort(forwardedPort);
+                        if (parsed < 1) {
+                            throw new CsrfFailure();
+                        }
+                        expectedPort = parsed;
+                    }
+                }
+                if (!expectedScheme.equalsIgnoreCase(uri.getScheme())
+                        || !stripBrackets(expectedHost).equalsIgnoreCase(stripBrackets(uri.getHost()))
+                        || expectedPort != port) {
+                    throw new CsrfFailure();
+                }
+            } catch (java.net.URISyntaxException | IllegalArgumentException e) {
                 throw new CsrfFailure();
             }
         }
@@ -377,35 +407,62 @@ public class LicenseController extends RestBaseController {
         }
     }
 
+    private static String stripBrackets(String host) {
+        return host.length() >= 2 && host.charAt(0) == '[' && host.charAt(host.length() - 1) == ']'
+                ? host.substring(1, host.length() - 1) : host;
+    }
+
+    private static int defaultPort(String scheme) {
+        return "https".equalsIgnoreCase(scheme) ? 443 : 80;
+    }
+
+    private static String firstHeaderValue(String header) {
+        if (header == null) {
+            return null;
+        }
+        int comma = header.indexOf(',');
+        String first = (comma >= 0 ? header.substring(0, comma) : header).trim();
+        return first.isEmpty() ? null : first;
+    }
+
+    private static int parsePort(String value) {
+        if (value.isEmpty() || value.length() > 5) {
+            return -1;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < '0' || c > '9') {
+                return -1;
+            }
+        }
+        int port = Integer.parseInt(value);
+        return port >= 1 && port <= 65535 ? port : -1;
+    }
+
     static String parsePayload(Action action, byte[] body) throws BadLicenseRequest {
         try {
             if ((action == Action.CLOCK_CHALLENGE || action == Action.CLOCK_CONFIRM) && body.length == 0) {
                 return null;
             }
-            try (JsonParser parser = JSON.createParser(decodeUtf8(body))) {
-                JsonNode object = JSON.readTree(parser);
-                if (object == null || !object.isObject() || parser.nextToken() != null) {
+            JsonNode object = LicenseCodec.parseStrictObject(JSON, body);
+            if (action == Action.CLOCK_CHALLENGE || action == Action.CLOCK_CONFIRM) {
+                if (!object.isEmpty()) {
                     throw new BadLicenseRequest("LICENSE_INVALID_REQUEST");
                 }
-                if (action == Action.CLOCK_CHALLENGE || action == Action.CLOCK_CONFIRM) {
-                    if (!object.isEmpty()) {
-                        throw new BadLicenseRequest("LICENSE_INVALID_REQUEST");
-                    }
-                    return null;
-                }
-                String field = action == Action.CLOCK_REPAIR ? "repair_certificate" : "certificate";
-                JsonNode certificate = object.get(field);
-                if (object.size() != 1 || certificate == null || !certificate.isTextual()
-                        || certificate.textValue().isEmpty()) {
-                    throw new BadLicenseRequest("LICENSE_INVALID_REQUEST");
-                }
-                int maximum = action == Action.CLOCK_REPAIR ? LicenseClockRepairVerifier.MAX_COMPACT_LENGTH
-                        : LicenseVerifier.MAX_COMPACT_LENGTH;
-                if (certificate.textValue().getBytes(StandardCharsets.UTF_8).length > maximum) {
-                    throw new BadLicenseRequest("LICENSE_INPUT_TOO_LARGE");
-                }
-                return certificate.textValue();
+                return null;
             }
+            String field = action == Action.CLOCK_REPAIR ? "repair_certificate" : "certificate";
+            JsonNode certificate = object.get(field);
+            if (object.size() != 1 || certificate == null || !certificate.isTextual()
+                    || certificate.textValue().isEmpty()) {
+                throw new BadLicenseRequest("LICENSE_INVALID_REQUEST");
+            }
+            int maximum = action == Action.CLOCK_REPAIR ? LicenseClockRepairVerifier.MAX_COMPACT_LENGTH
+                    : LicenseVerifier.MAX_COMPACT_LENGTH;
+            if (certificate.textValue().getBytes(StandardCharsets.UTF_8).length > maximum) {
+                throw new BadLicenseRequest("LICENSE_INPUT_TOO_LARGE");
+            }
+            return certificate.textValue();
         } catch (BadLicenseRequest e) {
             throw e;
         } catch (IOException e) {
@@ -414,21 +471,16 @@ public class LicenseController extends RestBaseController {
     }
 
     static byte[] readBounded(InputStream input, int maximum) throws IOException, BadLicenseRequest {
-        ByteArrayOutputStream output = new ByteArrayOutputStream(Math.min(maximum, 8192));
-        byte[] buffer = new byte[8192];
-        int size;
-        while ((size = input.read(buffer, 0, Math.min(buffer.length, maximum - output.size() + 1))) != -1) {
-            if (size > maximum - output.size()) {
-                throw new BadLicenseRequest("LICENSE_BODY_TOO_LARGE");
-            }
-            output.write(buffer, 0, size);
+        try {
+            return LicenseCodec.readBounded(input, maximum);
+        } catch (LicenseCodec.BodyTooLargeException e) {
+            throw new BadLicenseRequest("LICENSE_BODY_TOO_LARGE");
         }
-        return output.toByteArray();
     }
 
     static boolean validIdentifier(Action action, String identifier) {
-        return action == Action.IMPORT_RECEIPT ? identifier.matches("[0-9a-f]{64}")
-                : identifier.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
+        return action == Action.IMPORT_RECEIPT ? LicenseText.isHex64(identifier)
+                : LicenseCodec.isCanonicalUuid(identifier);
     }
 
     protected ResponseEntity<?> forward(Action action, String payload, byte[] body,
@@ -560,18 +612,9 @@ public class LicenseController extends RestBaseController {
         if ((status == 200 || status == 202) && body.get("committed_version") instanceof Number
                 && ((Number) body.get("committed_version")).longValue() > 0) {
             long version = ((Number) body.get("committed_version")).longValue();
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (env.getLicenseManager().getAppliedVersion() < version && System.nanoTime() < deadline) {
-                try {
-                    TimeUnit.MILLISECONDS.sleep(10);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    // We already have the Master's commit acknowledgement; cancellation cannot erase that fact.
-                    break;
-                }
-            }
+            long applied = LicenseCodec.awaitAppliedVersion(env.getLicenseManager(), version, 5000, 10);
             LicenseManagementResult result = new LicenseManagementResult(status, body)
-                    .withLocalAppliedVersion(env.getLicenseManager().getAppliedVersion());
+                    .withLocalAppliedVersion(applied);
             return response(result.getHttpStatus(), result.getBody(), retryAfter);
         }
         return response(status, body, retryAfter);
@@ -622,11 +665,6 @@ public class LicenseController extends RestBaseController {
         return response(503, body, null);
     }
 
-    private static String decodeUtf8(byte[] bytes) throws IOException {
-        return StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
-    }
-
     private static String encodeIdentity(UserIdentity identity) {
         return Base64.getUrlEncoder().withoutPadding()
                 .encodeToString(identity.toString().getBytes(StandardCharsets.UTF_8));
@@ -653,10 +691,23 @@ public class LicenseController extends RestBaseController {
         headers.setContentType(MediaType.APPLICATION_JSON);
         headers.setCacheControl("no-store");
         headers.set("X-Content-Type-Options", "nosniff");
-        if (retryAfter != null && retryAfter.matches("[0-9]{1,6}")) {
+        if (isDigits(retryAfter, 6)) {
             headers.set("Retry-After", retryAfter);
         }
         return ResponseEntity.status(status).headers(headers).body(body);
+    }
+
+    private static boolean isDigits(String value, int maxLength) {
+        if (value == null || value.isEmpty() || value.length() > maxLength) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static void restoreContext(ConnectContext previous) {

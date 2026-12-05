@@ -233,9 +233,7 @@ public abstract class ConnectProcessor {
             }
         }
 
-        String convertedStmt = LicenseSqlRedactor.requiresNativeParser(originStmt,
-                (ctx.getSessionVariable().getSqlMode() & SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES) != 0) ? originStmt
-                : SqlDialectHelper.convertSqlByDialect(originStmt, ctx.getSessionVariable());
+        String convertedStmt = SqlDialectHelper.convertSqlByDialect(originStmt, ctx.getSessionVariable());
         String sqlHash = DigestUtils.md5Hex(convertedStmt);
         ctx.setSqlHash(sqlHash);
 

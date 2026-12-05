@@ -9,10 +9,6 @@ package org.apache.doris.massdb.license;
 
 import org.apache.doris.common.io.Writable;
 
-import com.fasterxml.jackson.core.JsonFactory;
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.core.StreamReadConstraints;
-import com.fasterxml.jackson.core.StreamReadFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -22,8 +18,8 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
+import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
@@ -41,11 +37,8 @@ public final class LicensePersistRecord implements Writable {
     public static final short WATERMARK = 6203;
     public static final short REPAIR = 6204;
     public static final short INTEGRITY = 6205;
-    private static final ObjectMapper JSON = new ObjectMapper(JsonFactory.builder()
-            .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
-            .streamReadConstraints(StreamReadConstraints.builder().maxDocumentLength(MAX_BYTES)
-                    .maxStringLength(LicenseVerifier.MAX_COMPACT_LENGTH).maxNestingDepth(8)
-                    .maxNumberLength(20).maxNameLength(128).build()).build());
+    private static final ObjectMapper JSON = LicenseCodec.strictMapper(
+            8, MAX_BYTES, LicenseVerifier.MAX_COMPACT_LENGTH, 128);
 
     private final ObjectNode data;
     private final byte[] encoded;
@@ -253,8 +246,8 @@ public final class LicensePersistRecord implements Writable {
             JsonNode rollout = data.get("rollout");
             if (!rollout.isNull()) {
                 fields(rollout, "package_sha256", "trust_sha256", "frontend_version");
-                if (!text(rollout, "package_sha256", 64).matches("[0-9a-f]{64}")
-                        || !text(rollout, "trust_sha256", 64).matches("[0-9a-f]{64}")) {
+                if (!LicenseText.isHex64(text(rollout, "package_sha256", 64))
+                        || !LicenseText.isHex64(text(rollout, "trust_sha256", 64))) {
                     throw invalid();
                 }
                 number(rollout, "frontend_version");
@@ -474,11 +467,8 @@ public final class LicensePersistRecord implements Writable {
         if (!MessageDigest.isEqual(expected, checksum(bytes))) {
             throw invalid();
         }
-        try (JsonParser parser = JSON.createParser(bytes)) {
-            JsonNode value = JSON.readTree(parser);
-            if (!(value instanceof ObjectNode) || parser.nextToken() != null) {
-                throw invalid();
-            }
+        try {
+            JsonNode value = LicenseCodec.parseStrictObject(JSON, bytes);
             return new LicensePersistRecord((ObjectNode) value);
         } catch (IOException | IllegalArgumentException e) {
             throw invalid();
@@ -486,13 +476,8 @@ public final class LicensePersistRecord implements Writable {
     }
 
     private static void fields(JsonNode value, String... names) throws IOException {
-        if (value == null || !value.isObject() || value.size() != names.length) {
+        if (!LicenseCodec.hasExactFields(value, names)) {
             throw invalid();
-        }
-        for (String name : names) {
-            if (!value.has(name)) {
-                throw invalid();
-            }
         }
     }
 
@@ -525,8 +510,8 @@ public final class LicensePersistRecord implements Writable {
     }
 
     private static UUID uuid(String value) throws IOException {
-        UUID parsed = UUID.fromString(value);
-        if (!parsed.toString().equals(value)) {
+        UUID parsed = LicenseCodec.parseCanonicalUuid(value);
+        if (parsed == null) {
             throw invalid();
         }
         return parsed;
@@ -538,8 +523,8 @@ public final class LicensePersistRecord implements Writable {
 
     private static byte[] checksum(byte[] bytes) throws IOException {
         try {
-            return MessageDigest.getInstance("SHA-256").digest(bytes);
-        } catch (NoSuchAlgorithmException e) {
+            return LicenseCodec.sha256(bytes);
+        } catch (GeneralSecurityException e) {
             throw invalid();
         }
     }

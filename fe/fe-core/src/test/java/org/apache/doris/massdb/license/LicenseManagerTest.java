@@ -2400,6 +2400,36 @@ class LicenseManagerTest {
         }
     }
 
+    @Test
+    void backgroundMaintenanceSkipsUnchangedMembershipReadsUntilChangedOrReconciled() throws Exception {
+        start();
+        run(LicenseManager.Action.IMPORT, certificate(1, 900, 5_000));
+        java.lang.reflect.Method bgMaintenance = LicenseManager.class.getDeclaredMethod("maintenance",
+                Class.forName("org.apache.doris.massdb.license.LicenseManager$InitializationProof"));
+        bgMaintenance.setAccessible(true);
+        bgMaintenance.invoke(manager, new Object[] {null});
+        int baselineReads = host.membershipReads.get();
+
+        // Five 1-second background ticks with unchanged membership and no pending renewal do zero membership reads.
+        for (int i = 0; i < 5; i++) {
+            time.advance(1_000);
+            bgMaintenance.invoke(manager, new Object[] {null});
+        }
+        Assertions.assertEquals(baselineReads, host.membershipReads.get());
+
+        // Event-driven membership change publishes immediately.
+        host.beNodes = 1;
+        host.membershipVersion = 2;
+        manager.onMembershipChanged();
+        Assertions.assertEquals(baselineReads + 1, host.membershipReads.get());
+        Assertions.assertEquals(1, manager.getSnapshot().getRegisteredBe());
+
+        // Advancing past the 30-second fallback reconciliation interval triggers one reconciliation read.
+        time.advance(31_000);
+        bgMaintenance.invoke(manager, new Object[] {null});
+        Assertions.assertEquals(baselineReads + 2, host.membershipReads.get());
+    }
+
     private void start() throws Exception {
         manager.onMasterStart(true);
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);

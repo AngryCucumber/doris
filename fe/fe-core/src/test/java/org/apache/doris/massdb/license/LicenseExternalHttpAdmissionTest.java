@@ -307,6 +307,38 @@ class LicenseExternalHttpAdmissionTest {
         }
     }
 
+    @Test
+    void esSearchDoesNotReadBodyWhenDeniedAndRejectsOversizedBody() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            assertDenied(fixture.esAction.search(fixture.request, fixture.response), LicenseQueryStatus.EXPIRED);
+            Mockito.verify(fixture.request, Mockito.never()).getReader();
+
+            Mockito.when(fixture.manager.queryStatus()).thenReturn(LicenseQueryStatus.VALID);
+            Mockito.when(fixture.request.getReader()).thenReturn(new BufferedReader(new java.io.Reader() {
+                private int remaining = 16 * 1024 * 1024 + 16;
+
+                @Override
+                public int read(char[] cbuf, int off, int len) {
+                    if (remaining <= 0) {
+                        return -1;
+                    }
+                    int count = Math.min(len, remaining);
+                    Arrays.fill(cbuf, off, off + count, 'a');
+                    remaining -= count;
+                    return count;
+                }
+
+                @Override
+                public void close() {
+                }
+            }));
+            ResponseEntity<?> oversized = (ResponseEntity<?>) fixture.esAction.search(fixture.request, fixture.response);
+            Assertions.assertEquals(413, oversized.getStatusCode().value());
+            Mockito.verify(fixture.catalog, Mockito.never()).makeSureInitialized();
+            Mockito.verifyNoInteractions(fixture.esClient);
+        }
+    }
+
     private static void assertDenied(Object result, LicenseQueryStatus status) {
         ResponseEntity<?> response = (ResponseEntity<?>) result;
         Assertions.assertEquals(403, response.getStatusCode().value());

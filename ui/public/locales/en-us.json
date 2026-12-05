@@ -277,6 +277,8 @@
             "ACCESS_DENIED": "ADMIN privilege is required. Previous details and input were cleared.",
             "UNAUTHENTICATED": "The session expired. Sign in again.",
             "CSRF_REJECTED": "The same-origin security check failed. Verify the reverse proxy preserves the original request origin.",
+            "HTTPS_REQUIRED": "HTTPS is required for license management on this cluster. Open the Web UI over HTTPS.",
+            "LICENSE_STORE_UNAVAILABLE": "The license trust store is unavailable on this FE. Check FE logs and configuration.",
             "LICENSE_SUBMISSION_UNKNOWN": "The submission could not be confirmed. Query its receipt; do not assume it failed.",
             "LICENSE_IMPORT_HISTORY_UNAVAILABLE": "This submission cannot currently be confirmed from the available history.",
             "LICENSE_IMPORT_SUPERSEDED": "This certificate's sequence is not above the highest accepted sequence: it has been superseded and will not be accepted, so do not retry. Import a certificate with a higher sequence.",

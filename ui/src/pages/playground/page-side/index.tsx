@@ -45,7 +45,8 @@ export function PageSide(props: any) {
         if (!row) return undefined;
         const update = () => {
             const style = getComputedStyle(row);
-            const content = row.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+            const padding = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+            const content = row.clientWidth - padding;
             const limit = Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, Math.floor(content * MAX_SHARE)));
             setMaxWidth(limit);
         };
@@ -61,8 +62,9 @@ export function PageSide(props: any) {
     }, []);
 
     const onResize = function (e: SyntheticEvent, data: any) {
-        const width = data.size.width || 300;
-        setSideBoxWidth(width);
+        const raw = Number(data?.size?.width);
+        const width = Number.isFinite(raw) && raw > 0 ? raw : 300;
+        setSideBoxWidth(Math.max(MIN_WIDTH, Math.min(maxWidth, width)));
     };
     return (
         <Resizable

@@ -618,6 +618,90 @@ if '--assemble-package' in sys.argv:
         with self.assertRaisesRegex(ValueError, "Register independent Java source"):
             headers.check(root)
 
+    def test_native_evidence_rejects_extraction_report_path_traversal(self):
+        source = self.root / "components-traversal"
+        required = ["fe/lib/doris-fe.jar", "be/lib/doris_be", "ms/lib/doris_cloud",
+                    "tools/fdb/fdb_ctl.sh", "extensions/apache_hdfs_broker/lib/apache_hdfs_broker.jar",
+                    "extensions/hive-udf/lib/hive-udf.jar"]
+        for name in required:
+            path = source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.suffix == ".jar":
+                with zipfile.ZipFile(path, "w") as archive:
+                    archive.writestr("META-INF/LICENSE", "Fixture license")
+                    if name.startswith("fe/"):
+                        for file in self.ui.rglob("*"):
+                            if file.is_file():
+                                archive.write(file, "static/" + file.relative_to(self.ui).as_posix())
+            else:
+                path.write_bytes(b"unchanged runtime")
+        jdbc = source / "fe/lib/mariadb-java-client-3.0.9.jar"
+        with zipfile.ZipFile(jdbc, "w") as archive:
+            archive.writestr("META-INF/LICENSE", "Fixture JDBC license")
+        data = notices.metadata()
+        data["mariadb"]["jarSha256"] = notices.file_digest(jdbc)
+        report = source / "report.json"
+        report.write_text("{}\n", encoding="utf-8")
+        escaped_target = self.root / "escaped-report.json"
+        for bad_report in (str(report), "../escaped-report.json"):
+            with self.subTest(bad_report=bad_report):
+                evidence_file = self.root / f"evidence-{abs(hash(bad_report))}.json"
+                evidence_file.write_text(json.dumps({
+                    "binaries": {
+                        "be": {
+                            "binary": "be/lib/doris_be",
+                            "sha256": notices.file_digest(source / "be/lib/doris_be"),
+                            "archiveExtractionReport": bad_report,
+                            "archiveExtractionReportSha256": notices.file_digest(report),
+                        }
+                    }
+                }), encoding="utf-8")
+                actual_install = notices.install_fe
+                def install(destination, ui_dist):
+                    with patch.object(notices, "metadata", return_value=data), patch.object(notices, "check_ui"):
+                        actual_install(destination, ui_dist)
+                pkg = self.root / f"pkg-{abs(hash(bad_report))}"
+                aud = self.root / f"aud-{abs(hash(bad_report))}"
+                with patch.object(notices, "install_fe", side_effect=install):
+                    with self.assertRaisesRegex(ValueError, "Unsafe native extraction report path"):
+                        notices.assemble_package(source, pkg, aud, self.ui, native_evidence=evidence_file)
+                self.assertFalse(escaped_target.exists())
+
+    def test_check_source_headers_detects_unregistered_git_diff_files(self):
+        root, _ = self.header_fixture()
+        upstream_file = root / "fe/fe-core/src/main/java/org/apache/doris/ExampleUpstream.java"
+        upstream_file.parent.mkdir(parents=True, exist_ok=True)
+        upstream_file.write_text("class ExampleUpstream {}\n", encoding="utf-8")
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Header fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "core.hooksPath=/dev/null", *args], cwd=root, text=True
+            )
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-qm", "upstream baseline")
+        base_commit = git("rev-parse", "HEAD").strip()
+        prov_path = root / "dist/product-provenance.json"
+        prov = json.loads(prov_path.read_text(encoding="utf-8"))
+        prov["upstream"]["sourceCommit"] = base_commit
+        prov_path.write_text(json.dumps(prov, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        git("add", "dist/product-provenance.json")
+        git("commit", "-qm", "point baseline at fixture commit")
+        headers.check(root)
+
+        # Unregistered modification to an upstream source file must fail.
+        upstream_file.write_text("class ExampleUpstream { int x; }\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Unregistered source changes.*ExampleUpstream\\.java"):
+            headers.check(root)
+        upstream_file.write_text("class ExampleUpstream {}\n", encoding="utf-8")
+
+        # Unregistered newly added source file must fail.
+        new_script = root / "tools/unregistered_tool.py"
+        new_script.parent.mkdir(parents=True, exist_ok=True)
+        new_script.write_text("print('hi')\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Unregistered source changes.*unregistered_tool\\.py"):
+            headers.check(root)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,10 +17,7 @@ import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.Frontend;
 
-import com.fasterxml.jackson.core.JsonFactory;
-import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.core.StreamReadFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.net.HostAndPort;
@@ -37,14 +34,20 @@ import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.HttpsURLConnection;
 
 /**
@@ -61,10 +64,120 @@ public final class LicenseFeCompatibility {
     private static final long PROBE_BUDGET_NANOS = TimeUnit.SECONDS.toNanos(10);
     private static final DiagnosticLimiter DIAGNOSTICS = new DiagnosticLimiter();
     private static final List<Integer> OPCODES = Arrays.asList(6200, 6201, 6202, 6203, 6204, 6205);
-    private static final ObjectMapper JSON = new ObjectMapper(JsonFactory.builder()
-            .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION).build());
+    private static final ObjectMapper JSON = LicenseCodec.strictMapper(8, MAX_CAPABILITY_BYTES, 4096, 128);
+    private static final JsonNode OPCODES_NODE = JSON.valueToTree(OPCODES);
+    private static final ExecutorService PROBE_EXECUTOR = createProbeExecutor();
 
     private LicenseFeCompatibility() {
+    }
+
+    private static ExecutorService createProbeExecutor() {
+        AtomicInteger counter = new AtomicInteger();
+        return new ThreadPoolExecutor(0, 8, 60L, TimeUnit.SECONDS, new SynchronousQueue<>(),
+                runnable -> {
+                    Thread thread = new Thread(runnable, "license-fe-probe-" + counter.incrementAndGet());
+                    thread.setDaemon(true);
+                    return thread;
+                },
+                new ThreadPoolExecutor.CallerRunsPolicy());
+    }
+
+    private static final class ProbeOutcome {
+        private final Frontend frontend;
+        private final JsonNode capability;
+        private final long beforeMillis;
+        private final long afterMillis;
+        private final Throwable error;
+
+        private ProbeOutcome(Frontend frontend, JsonNode capability, long beforeMillis, long afterMillis,
+                Throwable error) {
+            this.frontend = frontend;
+            this.capability = capability;
+            this.beforeMillis = beforeMillis;
+            this.afterMillis = afterMillis;
+            this.error = error;
+        }
+    }
+
+    private static ProbeOutcome probeOne(Frontend frontend, String token, long deadline, int port) {
+        long before = LicenseClock.SYSTEM.wallTimeMillis();
+        try {
+            JsonNode capability = probe(frontend, token, deadline, port);
+            long after = LicenseClock.SYSTEM.wallTimeMillis();
+            return new ProbeOutcome(frontend, capability, before, after, null);
+        } catch (IOException | RuntimeException e) {
+            return new ProbeOutcome(frontend, null, before, LicenseClock.SYSTEM.wallTimeMillis(), e);
+        }
+    }
+
+    /**
+     * Probes peer FEs concurrently across distinct HTTP endpoints under a shared deadline so one slow or
+     * unreachable peer cannot starve others, while preserving sequential probes when multiple entries share an
+     * endpoint.
+     */
+    private static List<ProbeOutcome> probePeers(List<Frontend> targets, String token, long deadline,
+            Map<String, Integer> ports) {
+        if (targets.isEmpty()) {
+            return Collections.emptyList();
+        }
+        int defaultPort = Config.enable_https ? Config.https_port : Config.http_port;
+        Map<String, List<Integer>> byEndpoint = new LinkedHashMap<>();
+        int[] targetPorts = new int[targets.size()];
+        for (int i = 0; i < targets.size(); i++) {
+            Frontend frontend = targets.get(i);
+            int port = managementPort(frontend, defaultPort, ports);
+            targetPorts[i] = port;
+            String endpoint = NetUtils.getHostPortInAccessibleFormat(frontend.getHost(), port);
+            byEndpoint.computeIfAbsent(endpoint, ignored -> new ArrayList<>(1)).add(i);
+        }
+        ProbeOutcome[] results = new ProbeOutcome[targets.size()];
+        if (byEndpoint.size() == 1) {
+            for (int i = 0; i < targets.size(); i++) {
+                results[i] = probeOne(targets.get(i), token, deadline, targetPorts[i]);
+            }
+            return Arrays.asList(results);
+        }
+        List<List<Integer>> groups = new ArrayList<>(byEndpoint.values());
+        List<CompletableFuture<List<ProbeOutcome>>> futures = new ArrayList<>(groups.size());
+        for (List<Integer> indices : groups) {
+            futures.add(CompletableFuture.supplyAsync(() -> {
+                List<ProbeOutcome> groupOutcomes = new ArrayList<>(indices.size());
+                for (int idx : indices) {
+                    groupOutcomes.add(probeOne(targets.get(idx), token, deadline, targetPorts[idx]));
+                }
+                return groupOutcomes;
+            }, PROBE_EXECUTOR));
+        }
+        for (int g = 0; g < groups.size(); g++) {
+            List<Integer> indices = groups.get(g);
+            CompletableFuture<List<ProbeOutcome>> future = futures.get(g);
+            List<ProbeOutcome> groupOutcomes = null;
+            Throwable failure = null;
+            long remainingNanos = deadline - System.nanoTime();
+            try {
+                if (remainingNanos <= 0) {
+                    groupOutcomes = future.isDone() ? future.getNow(null) : null;
+                    if (groupOutcomes == null) {
+                        failure = new ProbeFailure("PROBE_DEADLINE", 0);
+                    }
+                } else {
+                    groupOutcomes = future.get(remainingNanos, TimeUnit.NANOSECONDS);
+                }
+            } catch (TimeoutException e) {
+                failure = new ProbeFailure("PROBE_DEADLINE", 0);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                failure = new ProbeFailure("PROBE_UNAVAILABLE", 0);
+            } catch (ExecutionException e) {
+                failure = e.getCause();
+            }
+            for (int k = 0; k < indices.size(); k++) {
+                int idx = indices.get(k);
+                results[idx] = groupOutcomes != null ? groupOutcomes.get(k)
+                        : new ProbeOutcome(targets.get(idx), null, 0, 0, failure);
+            }
+        }
+        return Arrays.asList(results);
     }
 
     public static Map<String, Object> localCapability(Env env, String trustDigest) {
@@ -104,30 +217,22 @@ public final class LicenseFeCompatibility {
         } catch (IOException e) {
             return LicenseClock.PeerVerdict.UNKNOWN;
         }
-        List<Long> peers = new ArrayList<>();
+        List<Frontend> targets = remoteFrontends(env, frontends);
         long deadline = System.nanoTime() + PROBE_BUDGET_NANOS;
-        for (Frontend frontend : frontends) {
-            if (frontend.getNodeName().equals(env.getNodeName())) {
+        List<Long> peers = new ArrayList<>(targets.size());
+        for (ProbeOutcome outcome : probePeers(targets, env.getToken(), deadline, ports)) {
+            if (outcome.error != null || outcome.capability == null) {
                 continue;
             }
-            try {
-                int defaultPort = Config.enable_https ? Config.https_port : Config.http_port;
-                long before = LicenseClock.SYSTEM.wallTimeMillis();
-                JsonNode capability = probe(frontend, env.getToken(), deadline, managementPort(frontend, defaultPort,
-                        ports));
-                long after = LicenseClock.SYSTEM.wallTimeMillis();
-                JsonNode wall = capability == null ? null : capability.get("wall_time_millis");
-                if (wall == null || !wall.isIntegralNumber() || !wall.canConvertToLong() || wall.longValue() < 0
-                        || wall.longValue() > LicenseClock.MAX_MILLIS) {
-                    continue;
-                }
-                // The peer read its clock during this round trip: compare it with ours at the round trip's midpoint
-                // and carry the difference to the moment selfWallMillis was read. Shifting by the elapsed time
-                // instead made every peer look ahead by the time spent on earlier probes (review L8).
-                peers.add(selfWallMillis + (wall.longValue() - (before + (after - before) / 2)));
-            } catch (IOException | RuntimeException e) {
-                // An unreachable or older FE does not vote.
+            JsonNode wall = outcome.capability.get("wall_time_millis");
+            if (wall == null || !wall.isIntegralNumber() || !wall.canConvertToLong() || wall.longValue() < 0
+                    || wall.longValue() > LicenseClock.MAX_MILLIS) {
+                continue;
             }
+            // The peer read its clock during this round trip: compare it with ours at the round trip's midpoint
+            // and carry the difference to the moment selfWallMillis was read (review L8).
+            peers.add(selfWallMillis + (wall.longValue() - (outcome.beforeMillis
+                    + (outcome.afterMillis - outcome.beforeMillis) / 2)));
         }
         return peerVerdict(selfWallMillis, peers, toleranceMillis);
     }
@@ -147,27 +252,32 @@ public final class LicenseFeCompatibility {
         } catch (IOException e) {
             return mismatches;
         }
+        List<Frontend> targets = remoteFrontends(env, env.getFrontends(null));
         long deadline = System.nanoTime() + PROBE_BUDGET_NANOS;
-        for (Frontend frontend : env.getFrontends(null)) {
-            if (frontend.getNodeName().equals(env.getNodeName())) {
+        for (ProbeOutcome outcome : probePeers(targets, env.getToken(), deadline, ports)) {
+            if (outcome.error != null || outcome.capability == null) {
                 continue;
             }
-            try {
-                int defaultPort = Config.enable_https ? Config.https_port : Config.http_port;
-                JsonNode capability = probe(frontend, env.getToken(), deadline, managementPort(frontend, defaultPort,
-                        ports));
-                JsonNode digest = capability == null ? null : capability.get("trust_sha256");
-                if (digest == null || !digest.isTextual() || !digest.textValue().matches("[0-9a-f]{64}")) {
-                    continue;
-                }
-                if (!localDigest.equals(digest.textValue())) {
-                    mismatches.add(safeIdentity(frontend.getNodeName()) + "=" + digest.textValue().substring(0, 12));
-                }
-            } catch (IOException | RuntimeException e) {
-                // An unreachable or older FE is not compared.
+            JsonNode digest = outcome.capability.get("trust_sha256");
+            if (digest == null || !digest.isTextual() || !LicenseText.isHex64(digest.textValue())) {
+                continue;
+            }
+            if (!localDigest.equals(digest.textValue())) {
+                mismatches.add(safeIdentity(outcome.frontend.getNodeName()) + "="
+                        + digest.textValue().substring(0, 12));
             }
         }
         return mismatches;
+    }
+
+    private static List<Frontend> remoteFrontends(Env env, List<Frontend> frontends) {
+        List<Frontend> targets = new ArrayList<>(Math.max(0, frontends.size() - 1));
+        for (Frontend frontend : frontends) {
+            if (!frontend.getNodeName().equals(env.getNodeName())) {
+                targets.add(frontend);
+            }
+        }
+        return targets;
     }
 
     static LicenseClock.PeerVerdict peerVerdict(long selfWallMillis, List<Long> peers, long toleranceMillis) {
@@ -242,67 +352,65 @@ public final class LicenseFeCompatibility {
             return reject(env, null, "MANAGEMENT_PORTS_INVALID", "massdb_license_fe_management_ports", 0, diagnostics);
         }
         Map<String, Integer> hostCounts = new LinkedHashMap<>();
-        for (Frontend frontend : frontends) {
-            hostCounts.merge(frontend.getHost(), 1, Integer::sum);
-        }
-        long deadline = System.nanoTime() + PROBE_BUDGET_NANOS;
+        List<Frontend> remote = new ArrayList<>();
         boolean foundSelf = false;
         for (Frontend frontend : frontends) {
+            hostCounts.merge(frontend.getHost(), 1, Integer::sum);
             if (frontend.getNodeName().equals(env.getNodeName())) {
                 foundSelf = true;
                 String mismatch = mismatchField(JSON.valueToTree(local), frontend, local, false);
                 if (mismatch != null) {
                     return reject(env, frontend, "CAPABILITY_MISMATCH", mismatch, 0, diagnostics);
                 }
-                continue;
-            }
-            try {
-                int defaultPort = Config.enable_https ? Config.https_port : Config.http_port;
-                int port = managementPort(frontend, defaultPort, ports);
-                // The legacy heartbeat treats all same-host FE identities as self. The fresh endpoint proof
-                // remains authoritative for these identities, including their distinct edit-log ports.
-                boolean reliableHeartbeat = hostCounts.get(frontend.getHost()) == 1;
-                String mismatch = mismatchField(probe(frontend, env.getToken(), deadline, port), frontend,
-                        local, reliableHeartbeat);
-                if (mismatch != null) {
-                    return reject(env, frontend, "CAPABILITY_MISMATCH", mismatch, 0, diagnostics);
-                }
-            } catch (ProbeFailure e) {
-                return reject(env, frontend, e.reason, "probe", e.httpStatus, diagnostics);
-            } catch (SocketTimeoutException e) {
-                return reject(env, frontend, "PROBE_TIMEOUT", "probe", 0, diagnostics);
-            } catch (JsonProcessingException e) {
-                return reject(env, frontend, "INVALID_CAPABILITY_JSON", "response", 0, diagnostics);
-            } catch (IOException | RuntimeException e) {
-                // An old FE, missing trust, offline member or authentication failure cannot prove compatibility.
-                return reject(env, frontend, "PROBE_UNAVAILABLE", "probe", 0, diagnostics);
+            } else {
+                remote.add(frontend);
             }
         }
         if (!foundSelf) {
             return reject(env, null, "SELF_NOT_REGISTERED", "membership", 0, diagnostics);
         }
+        long deadline = System.nanoTime() + PROBE_BUDGET_NANOS;
+        for (ProbeOutcome outcome : probePeers(remote, env.getToken(), deadline, ports)) {
+            if (outcome.error != null) {
+                return rejectProbeError(env, outcome.frontend, outcome.error, diagnostics);
+            }
+            boolean reliableHeartbeat = hostCounts.get(outcome.frontend.getHost()) == 1;
+            String mismatch = mismatchField(outcome.capability, outcome.frontend, local, reliableHeartbeat);
+            if (mismatch != null) {
+                return reject(env, outcome.frontend, "CAPABILITY_MISMATCH", mismatch, 0, diagnostics);
+            }
+        }
+        List<Frontend> unknownMembers = new ArrayList<>();
         for (InetSocketAddress member : unregisteredGroupMembers(env, frontends)) {
-            Frontend unknown = new Frontend(FrontendNodeType.UNKNOWN, "replication-group-member",
-                    member.getHostString(), member.getPort());
-            try {
-                int defaultPort = Config.enable_https ? Config.https_port : Config.http_port;
-                int port = managementPort(unknown, defaultPort, ports);
-                String mismatch = moduleMismatchField(probe(unknown, env.getToken(), deadline, port), unknown);
-                if (mismatch != null) {
-                    return reject(env, unknown, "CAPABILITY_MISMATCH", mismatch, 0, diagnostics);
-                }
-            } catch (ProbeFailure e) {
-                return reject(env, unknown, e.reason, "probe", e.httpStatus, diagnostics);
-            } catch (SocketTimeoutException e) {
-                return reject(env, unknown, "PROBE_TIMEOUT", "probe", 0, diagnostics);
-            } catch (JsonProcessingException e) {
-                return reject(env, unknown, "INVALID_CAPABILITY_JSON", "response", 0, diagnostics);
-            } catch (IOException | RuntimeException e) {
-                return reject(env, unknown, "PROBE_UNAVAILABLE", "probe", 0, diagnostics);
+            unknownMembers.add(new Frontend(FrontendNodeType.UNKNOWN, "replication-group-member",
+                    member.getHostString(), member.getPort()));
+        }
+        for (ProbeOutcome outcome : probePeers(unknownMembers, env.getToken(), deadline, ports)) {
+            if (outcome.error != null) {
+                return rejectProbeError(env, outcome.frontend, outcome.error, diagnostics);
+            }
+            String mismatch = moduleMismatchField(outcome.capability, outcome.frontend);
+            if (mismatch != null) {
+                return reject(env, outcome.frontend, "CAPABILITY_MISMATCH", mismatch, 0, diagnostics);
             }
         }
         return before.equals(frontendIdentities(env.getFrontends(null)))
                 || reject(env, null, "MEMBERSHIP_CHANGED", "membership", 0, diagnostics);
+    }
+
+    private static boolean rejectProbeError(Env env, Frontend frontend, Throwable error,
+            DiagnosticLimiter diagnostics) {
+        if (error instanceof ProbeFailure) {
+            ProbeFailure failure = (ProbeFailure) error;
+            return reject(env, frontend, failure.reason, "probe", failure.httpStatus, diagnostics);
+        }
+        if (error instanceof SocketTimeoutException) {
+            return reject(env, frontend, "PROBE_TIMEOUT", "probe", 0, diagnostics);
+        }
+        if (error instanceof JsonProcessingException) {
+            return reject(env, frontend, "INVALID_CAPABILITY_JSON", "response", 0, diagnostics);
+        }
+        return reject(env, frontend, "PROBE_UNAVAILABLE", "probe", 0, diagnostics);
     }
 
     /**
@@ -340,28 +448,26 @@ public final class LicenseFeCompatibility {
         if (capability == null || !capability.isObject()) {
             return "response";
         }
-        if (!capability.path("schema_version").isIntegralNumber()
-                || !capability.path("schema_version").canConvertToInt()
-                || capability.path("schema_version").asInt() != 1) {
+        if (!intEquals(capability.path("schema_version"), 1)) {
             return "schema_version";
         }
-        if (!capability.path("format_version").isIntegralNumber()
-                || !capability.path("format_version").canConvertToInt()
-                || capability.path("format_version").asInt() != 1) {
+        if (!intEquals(capability.path("format_version"), 1)) {
             return "format_version";
         }
         if (!"massdbLicenseV1".equals(capability.path("module").asText())) {
             return "module";
         }
-        if (!JSON.valueToTree(OPCODES).equals(capability.path("journal_opcodes"))) {
+        if (!OPCODES_NODE.equals(capability.path("journal_opcodes"))) {
             return "journal_opcodes";
         }
-        if (!capability.path("edit_log_port").isIntegralNumber()
-                || !capability.path("edit_log_port").canConvertToInt()
-                || member.getEditLogPort() != capability.path("edit_log_port").asInt()) {
+        if (!intEquals(capability.path("edit_log_port"), member.getEditLogPort())) {
             return "edit_log_port";
         }
         return null;
+    }
+
+    private static boolean intEquals(JsonNode node, int expected) {
+        return node.isIntegralNumber() && node.canConvertToInt() && node.asInt() == expected;
     }
 
     static boolean matches(JsonNode capability, Frontend frontend, Map<String, Object> local,
@@ -371,24 +477,9 @@ public final class LicenseFeCompatibility {
 
     private static String mismatchField(JsonNode capability, Frontend frontend, Map<String, Object> local,
             boolean checkHeartbeatProcess) {
-        if (capability == null || !capability.isObject()) {
-            return "response";
-        }
-        if (!capability.path("schema_version").isIntegralNumber()
-                || !capability.path("schema_version").canConvertToInt()
-                || capability.path("schema_version").asInt() != 1) {
-            return "schema_version";
-        }
-        if (!capability.path("format_version").isIntegralNumber()
-                || !capability.path("format_version").canConvertToInt()
-                || capability.path("format_version").asInt() != 1) {
-            return "format_version";
-        }
-        if (!"massdbLicenseV1".equals(capability.path("module").asText())) {
-            return "module";
-        }
-        if (!JSON.valueToTree(OPCODES).equals(capability.path("journal_opcodes"))) {
-            return "journal_opcodes";
+        String moduleError = moduleMismatchField(capability, frontend);
+        if (moduleError != null) {
+            return moduleError;
         }
         if (!frontend.getNodeName().equals(capability.path("fe_node_name").asText())) {
             return "fe_node_name";
@@ -396,18 +487,12 @@ public final class LicenseFeCompatibility {
         if (!frontend.getHost().equals(capability.path("fe_host").asText())) {
             return "fe_host";
         }
-        if (!capability.path("edit_log_port").isIntegralNumber()
-                || !capability.path("edit_log_port").canConvertToInt()
-                || frontend.getEditLogPort() != capability.path("edit_log_port").asInt()) {
-            return "edit_log_port";
-        }
-        if (!capability.path("process_uuid").isIntegralNumber()
-                || !capability.path("process_uuid").canConvertToLong()
-                || capability.path("process_uuid").asLong() == 0) {
+        JsonNode uuid = capability.path("process_uuid");
+        if (!uuid.isIntegralNumber() || !uuid.canConvertToLong() || uuid.asLong() == 0) {
             return "process_uuid";
         }
         return !checkHeartbeatProcess || frontend.getProcessUUID() == 0
-                || frontend.getProcessUUID() == capability.path("process_uuid").asLong() ? null : "process_uuid";
+                || frontend.getProcessUUID() == uuid.asLong() ? null : "process_uuid";
     }
 
     private static boolean reject(Env env, Frontend frontend, String reason, String field, int httpStatus,
@@ -483,16 +568,13 @@ public final class LicenseFeCompatibility {
                 HostAndPort address = HostAndPort.fromString(identity).requireBracketsForIPv6();
                 String host = address.getHost();
                 if (!address.hasPort() || address.getPort() < 1 || host.isEmpty()
-                        || !host.matches("[A-Za-z0-9_.:%-]+")
+                        || !isHostChars(host)
                         || !identity.equals(NetUtils.getHostPortInAccessibleFormat(host, address.getPort()))) {
                     throw new IllegalArgumentException();
                 }
                 String value = entry.substring(separator + 1).trim();
-                if (!value.matches("[0-9]{1,5}")) {
-                    throw new IllegalArgumentException();
-                }
-                int port = Integer.parseInt(value);
-                if (port < 1 || port > 65535 || ports.put(identity, port) != null) {
+                int port = parseBoundedPort(value);
+                if (port < 1 || ports.put(identity, port) != null) {
                     throw new IllegalArgumentException();
                 }
             } catch (IllegalArgumentException e) {
@@ -500,6 +582,31 @@ public final class LicenseFeCompatibility {
             }
         }
         return Collections.unmodifiableMap(ports);
+    }
+
+    private static boolean isHostChars(String host) {
+        for (int i = 0; i < host.length(); i++) {
+            char c = host.charAt(i);
+            if (!(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9')
+                    && c != '_' && c != '.' && c != ':' && c != '%' && c != '-') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static int parseBoundedPort(String value) {
+        if (value.isEmpty() || value.length() > 5) {
+            return -1;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < '0' || c > '9') {
+                return -1;
+            }
+        }
+        int port = Integer.parseInt(value);
+        return port >= 1 && port <= 65535 ? port : -1;
     }
 
     public static int managementPort(Frontend frontend, int defaultPort) throws IOException {
@@ -557,13 +664,14 @@ public final class LicenseFeCompatibility {
                 throw new ProbeFailure("CAPABILITY_TOO_LARGE", status);
             }
             try (InputStream input = connection.getInputStream()) {
-                try (JsonParser parser = JSON.createParser(readBounded(input, deadline))) {
-                    JsonNode result = JSON.readTree(parser);
-                    if (parser.nextToken() != null) {
-                        throw new ProbeFailure("INVALID_CAPABILITY_JSON", 0);
-                    }
-                    return result;
+                return LicenseCodec.parseStrictObject(JSON, readBounded(input, deadline));
+            } catch (JsonProcessingException e) {
+                throw e;
+            } catch (IOException e) {
+                if (e instanceof ProbeFailure) {
+                    throw e;
                 }
+                throw new ProbeFailure("INVALID_CAPABILITY_JSON", 0);
             }
         } finally {
             connection.disconnect();
@@ -575,7 +683,7 @@ public final class LicenseFeCompatibility {
         byte[] buffer = new byte[4096];
         int read;
         while ((read = input.read(buffer)) != -1) {
-            if (System.nanoTime() > deadline) {
+            if (System.nanoTime() - deadline > 0) {
                 throw new ProbeFailure("PROBE_DEADLINE", 0);
             }
             if (output.size() + read > MAX_CAPABILITY_BYTES) {
@@ -599,7 +707,7 @@ public final class LicenseFeCompatibility {
     }
 
     static long membershipVersion(List<String> identities) {
-        MessageDigest digest = sha256();
+        MessageDigest digest = LicenseCodec.sha256Digest();
         for (String identity : identities) {
             digest.update(identity.getBytes(StandardCharsets.UTF_8));
             digest.update((byte) 0);
@@ -610,13 +718,5 @@ public final class LicenseFeCompatibility {
             result = (result << 8) | (bytes[i] & 0xffL);
         }
         return result & Long.MAX_VALUE;
-    }
-
-    private static MessageDigest sha256() {
-        try {
-            return MessageDigest.getInstance("SHA-256");
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("JDK SHA-256 unavailable", e);
-        }
     }
 }

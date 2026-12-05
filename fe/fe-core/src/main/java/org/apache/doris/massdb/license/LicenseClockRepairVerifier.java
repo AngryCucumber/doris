@@ -7,31 +7,16 @@
 
 package org.apache.doris.massdb.license;
 
-import com.fasterxml.jackson.core.JsonFactory;
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.core.StreamReadConstraints;
-import com.fasterxml.jackson.core.StreamReadFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.CodingErrorAction;
-import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
-import java.security.KeyFactory;
-import java.security.MessageDigest;
 import java.security.PublicKey;
-import java.security.Signature;
 import java.security.SignatureException;
-import java.security.spec.X509EncodedKeySpec;
 import java.util.Arrays;
-import java.util.Base64;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -45,32 +30,13 @@ public final class LicenseClockRepairVerifier {
     private static final Set<String> CLAIM_FIELDS = fields("schema_version", "product", "deployment_id", "repair_id",
             "nonce", "clock_epoch", "repair_authorization_version", "leader_term", "issued_at", "not_before",
             "expires_at");
-    private static final ObjectMapper JSON = new ObjectMapper(JsonFactory.builder()
-            .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
-            .streamReadConstraints(StreamReadConstraints.builder()
-                    .maxNestingDepth(4).maxDocumentLength(MAX_COMPACT_LENGTH)
-                    .maxNumberLength(20).maxStringLength(1024).maxNameLength(128).build()).build());
+    private static final ObjectMapper JSON = LicenseCodec.strictMapper(4, MAX_COMPACT_LENGTH, 1024, 128);
     private final Map<String, PublicKey> repairKeys;
 
     /** The caller supplies only purpose=time_repair keys, never the general license key set. */
     public LicenseClockRepairVerifier(Map<String, PublicKey> repairKeys) {
-        if (repairKeys == null) {
-            throw new IllegalArgumentException("Repair-purpose key set required");
-        }
-        Map<String, PublicKey> copy = new HashMap<>();
-        try {
-            KeyFactory factory = KeyFactory.getInstance("Ed25519");
-            for (Map.Entry<String, PublicKey> entry : repairKeys.entrySet()) {
-                if (!LicenseText.matches(entry.getKey(), 128, true) || entry.getValue() == null
-                        || entry.getValue().getEncoded() == null) {
-                    throw new IllegalArgumentException("Invalid repair-purpose key");
-                }
-                copy.put(entry.getKey(), factory.generatePublic(new X509EncodedKeySpec(entry.getValue().getEncoded())));
-            }
-        } catch (GeneralSecurityException e) {
-            throw new IllegalArgumentException("Invalid repair-purpose key");
-        }
-        this.repairKeys = Collections.unmodifiableMap(copy);
+        this.repairKeys = LicenseCodec.copyEd25519Keys(repairKeys,
+                "Repair-purpose key set required", "Invalid repair-purpose key");
     }
 
     /** Does not consult either the polluted watermark or wall time. */
@@ -78,18 +44,14 @@ public final class LicenseClockRepairVerifier {
         if (compact == null || compact.isEmpty() || compact.length() > MAX_COMPACT_LENGTH) {
             throw invalid();
         }
-        for (int i = 0; i < compact.length(); i++) {
-            if (compact.charAt(i) > 127) {
-                throw invalid();
-            }
-        }
-        String[] parts = compact.split("\\.", -1);
-        if (parts.length != 3) {
+        String[] parts = LicenseCodec.splitCompactJws(compact);
+        if (parts == null) {
             throw invalid();
         }
         JsonNode header = object(decode(parts[0]));
-        requireFields(header, HEADER_FIELDS);
-        if (!TYPE.equals(header.path("typ").textValue()) || !"Ed25519".equals(header.path("alg").textValue())) {
+        if (!LicenseCodec.hasExactFields(header, HEADER_FIELDS)
+                || !TYPE.equals(header.path("typ").textValue())
+                || !"Ed25519".equals(header.path("alg").textValue())) {
             throw invalid();
         }
         String kid = text(header, "kid", 128);
@@ -98,14 +60,8 @@ public final class LicenseClockRepairVerifier {
             throw new LicenseRepairException(LicenseRepairException.Code.UNTRUSTED_REPAIR_KEY);
         }
         byte[] signature = decode(parts[2]);
-        if (signature.length != 64) {
-            throw invalid();
-        }
         try {
-            Signature verifier = Signature.getInstance("Ed25519");
-            verifier.initVerify(key);
-            verifier.update((parts[0] + "." + parts[1]).getBytes(StandardCharsets.US_ASCII));
-            if (!verifier.verify(signature)) {
+            if (!LicenseCodec.verifyEd25519(key, parts[0], parts[1], signature)) {
                 throw invalid();
             }
         } catch (SignatureException e) {
@@ -114,8 +70,8 @@ public final class LicenseClockRepairVerifier {
             throw new LicenseRepairException(LicenseRepairException.Code.VERIFICATION_UNAVAILABLE);
         }
         JsonNode claims = object(decode(parts[1]));
-        requireFields(claims, CLAIM_FIELDS);
-        if (number(claims, "schema_version", 1, 1) != 1
+        if (!LicenseCodec.hasExactFields(claims, CLAIM_FIELDS)
+                || number(claims, "schema_version", 1, 1) != 1
                 || !"MassDB SQL".equals(claims.path("product").textValue())) {
             throw invalid();
         }
@@ -134,8 +90,12 @@ public final class LicenseClockRepairVerifier {
         if (from >= until || until - from > MAX_WINDOW_SECONDS || issued > until) {
             throw invalid();
         }
-        return new Ticket(deployment, repairId, term, nonce, epoch, authorization, issued, from, until, kid,
-                fingerprint(compact));
+        try {
+            return new Ticket(deployment, repairId, term, nonce, epoch, authorization, issued, from, until, kid,
+                    LicenseCodec.sha256HexAscii(compact));
+        } catch (GeneralSecurityException e) {
+            throw new LicenseRepairException(LicenseRepairException.Code.VERIFICATION_UNAVAILABLE);
+        }
     }
 
     public static final class Ticket {
@@ -212,33 +172,8 @@ public final class LicenseClockRepairVerifier {
         }
     }
 
-    private static String fingerprint(String compact) throws LicenseRepairException {
-        try {
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(compact.getBytes(StandardCharsets.US_ASCII));
-            StringBuilder result = new StringBuilder(64);
-            for (byte value : digest) {
-                result.append(String.format("%02x", value & 255));
-            }
-            return result.toString();
-        } catch (GeneralSecurityException e) {
-            throw new LicenseRepairException(LicenseRepairException.Code.VERIFICATION_UNAVAILABLE);
-        }
-    }
-
     private static Set<String> fields(String... fields) {
         return Collections.unmodifiableSet(new HashSet<>(Arrays.asList(fields)));
-    }
-
-    private static void requireFields(JsonNode value, Set<String> expected) throws LicenseRepairException {
-        if (!value.isObject() || value.size() != expected.size()) {
-            throw invalid();
-        }
-        Iterator<String> names = value.fieldNames();
-        while (names.hasNext()) {
-            if (!expected.contains(names.next())) {
-                throw invalid();
-            }
-        }
     }
 
     private static String text(JsonNode node, String name, int max) throws LicenseRepairException {
@@ -259,54 +194,24 @@ public final class LicenseClockRepairVerifier {
     }
 
     private static UUID uuid(JsonNode node, String name) throws LicenseRepairException {
-        String value = text(node, name, 36);
-        try {
-            UUID result = UUID.fromString(value);
-            if (!result.toString().equals(value)) {
-                throw invalid();
-            }
-            return result;
-        } catch (IllegalArgumentException e) {
+        UUID parsed = LicenseCodec.parseCanonicalUuid(text(node, name, 36));
+        if (parsed == null) {
             throw invalid();
         }
+        return parsed;
     }
 
     private static byte[] decode(String text) throws LicenseRepairException {
-        if (text.isEmpty()) {
-            throw invalid();
-        }
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
-            if (!(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9')
-                    && c != '-' && c != '_') {
-                throw invalid();
-            }
-        }
         try {
-            byte[] decoded = Base64.getUrlDecoder().decode(text);
-            if (!Base64.getUrlEncoder().withoutPadding().encodeToString(decoded).equals(text)) {
-                throw invalid();
-            }
-            return decoded;
+            return LicenseCodec.decodeCanonicalBase64Url(text);
         } catch (IllegalArgumentException e) {
             throw invalid();
         }
     }
 
     private static JsonNode object(byte[] bytes) throws LicenseRepairException {
-        String input;
         try {
-            input = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
-        } catch (CharacterCodingException e) {
-            throw invalid();
-        }
-        try (JsonParser parser = JSON.createParser(input)) {
-            JsonNode value = JSON.readTree(parser);
-            if (value == null || !value.isObject() || parser.nextToken() != null) {
-                throw invalid();
-            }
-            return value;
+            return LicenseCodec.parseStrictObject(JSON, bytes);
         } catch (IOException e) {
             throw invalid();
         }

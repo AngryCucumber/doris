@@ -401,4 +401,16 @@ class LicenseSqlParserTest {
             Assertions.assertFalse(BaseViewInfo.rewriteSql(replacements, sql).contains("private.payload.signature"));
         }
     }
+
+    @Test
+    void defaultDorisDialectOrdinarySqlSkipsRedactorScansOnHotPath() {
+        SessionVariable session = new SessionVariable();
+        String sql = "SELECT id, name FROM demo_table WHERE id = 1";
+        try (MockedStatic<LicenseSqlRedactor> redactor = Mockito.mockStatic(
+                LicenseSqlRedactor.class, Mockito.CALLS_REAL_METHODS)) {
+            Assertions.assertEquals(sql, SqlDialectHelper.convertSqlByDialect(sql, session));
+            Assertions.assertEquals(1, new NereidsParser().parseSQL(sql, session).size());
+            redactor.verifyNoInteractions();
+        }
+    }
 }

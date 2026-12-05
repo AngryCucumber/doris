@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Modified for MassDB SQL. See MODIFICATIONS.md for details.
 
 package org.apache.doris.httpv2.rest;
 
@@ -34,6 +35,7 @@ import org.apache.doris.httpv2.exception.UnauthorizedException;
 import org.apache.doris.httpv2.rest.manager.HttpUtils;
 import org.apache.doris.httpv2.util.ExecutionResultSet;
 import org.apache.doris.httpv2.util.StatementSubmitter;
+import org.apache.doris.massdb.license.LicenseSqlRedactor;
 import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.CopyIntoCommand;
@@ -215,7 +217,7 @@ public class CopyIntoAction extends RestBaseController {
         MetricRepo.HTTP_COUNTER_COPY_INFO_QUERY_REQUEST.increase(1L);
         String postContent = HttpUtils.getBody(request);
         LOG.info("query request parameter {} header {} body {}", request.getParameterMap(), getHeadersInfo(request),
-                postContent);
+                LicenseSqlRedactor.redact(postContent));
         Map<String, Object> resultMap = new HashMap<>(3);
         try {
             long startTime = System.currentTimeMillis();
@@ -225,7 +227,7 @@ public class CopyIntoAction extends RestBaseController {
             }
             JSONObject jsonObject = (JSONObject) JSONValue.parse(postContent);
             if (jsonObject == null) {
-                return ResponseEntityBuilder.badRequest("malformed json: " + postContent);
+                return ResponseEntityBuilder.badRequest("malformed json: " + LicenseSqlRedactor.redact(postContent));
             }
 
             String copyIntoSql = (String) jsonObject.get("sql");
@@ -237,10 +239,11 @@ public class CopyIntoAction extends RestBaseController {
             String clusterName = (String) jsonObject.getOrDefault("cluster", "");
             LogicalPlan logicalPlan = analyzeStmt(copyIntoSql);
             if (!(logicalPlan instanceof CopyIntoCommand)) {
-                return ResponseEntityBuilder.badRequest("just support copy into sql: " + copyIntoSql);
+                return ResponseEntityBuilder.badRequest(
+                        "just support copy into sql: " + LicenseSqlRedactor.redact(copyIntoSql));
             }
 
-            LOG.info("copy into stmt: {}", copyIntoSql);
+            LOG.info("copy into stmt: {}", LicenseSqlRedactor.redact(copyIntoSql));
 
             ConnectContext.get().changeDefaultCatalog(InternalCatalog.INTERNAL_CATALOG_NAME);
             return executeQuery(authInfo, copyIntoSql, response, clusterName, startTime);

@@ -12,10 +12,15 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
+TRACKED_SOURCE_EXTENSIONS = {
+    ".java", ".cpp", ".cc", ".c", ".h", ".hpp",
+    ".py", ".sh", ".ts", ".tsx", ".js", ".cjs", ".less", ".groovy", ".g4",
+}
 PENDING = (
     "MassDB SQL implementation.\n"
     "Licensing decision pending (A02); see dist/source-headers.json.\n"
@@ -55,6 +60,60 @@ def independent_pattern(root=ROOT):
     lines = commercial_header(Path("Independent.java"), root).splitlines()
     commercial = r"\r?\n".join(re.escape(line) for line in lines) + r"\r?\n"
     return "(?:" + apache_pattern(root) + r"|\A" + commercial + ")"
+
+
+def _is_tracked_source(rel_path):
+    if rel_path.startswith(("ui/dist/", "gensrc/build/", "output/", ".build-records/")):
+        return False
+    path = Path(rel_path)
+    return path.suffix in TRACKED_SOURCE_EXTENSIONS or path.name.startswith("Dockerfile")
+
+
+def _check_git_diff_coverage(root, policy, company, registered):
+    base = company.get("upstream", {}).get("sourceCommit", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", base) or not (root / ".git").exists():
+        return
+    verify = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", base + "^{commit}"],
+        cwd=root, capture_output=True, text=True,
+    )
+    if verify.returncode != 0:
+        return
+    registered_set = set(registered)
+    modified_set = set(policy["modifiedUpstream"])
+    unregistered_added = []
+    unregistered_modified = []
+    diff_out = subprocess.check_output(
+        ["git", "diff", "--name-status", "-M", base], cwd=root, text=True,
+    )
+    for line in diff_out.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        status, rel_path = parts[0], parts[-1]
+        if status.startswith("D") or status == "R100" or not _is_tracked_source(rel_path):
+            continue
+        if status == "A":
+            if rel_path not in registered_set:
+                unregistered_added.append(rel_path)
+        elif rel_path not in modified_set and rel_path not in registered_set:
+            unregistered_modified.append(rel_path)
+    untracked = subprocess.check_output(
+        ["git", "ls-files", "--others", "--exclude-standard"], cwd=root, text=True,
+    )
+    for rel_path in untracked.splitlines():
+        if rel_path.strip() and _is_tracked_source(rel_path) and rel_path not in registered_set:
+            unregistered_added.append(rel_path)
+    problems = []
+    if unregistered_added:
+        problems.append("added: " + ", ".join(sorted(set(unregistered_added))))
+    if unregistered_modified:
+        problems.append("modified upstream: " + ", ".join(sorted(set(unregistered_modified))))
+    if problems:
+        raise ValueError(
+            f"Unregistered source changes relative to upstream {base[:12]} "
+            f"({'; '.join(problems)}); register them in dist/source-headers.json"
+        )
 
 
 def check(root=ROOT, release=False):
@@ -115,6 +174,7 @@ def check(root=ROOT, release=False):
     if independent.find("property[@name='format']").get("value") != independent_pattern(root):
         raise ValueError("Checkstyle independent-header pattern differs from the reviewed templates")
     company = json.loads((root / "dist/product-provenance.json").read_text())
+    _check_git_diff_coverage(root, policy, company, registered)
     if policy["commercial"]:
         if company["newCodeLicense"] != "LicenseRef-MassDB-Commercial":
             raise ValueError("Company commercial registry differs from the A02 decision")

@@ -628,6 +628,46 @@ class LicenseControllerTest {
         Assertions.assertEquals(0, controller.executions);
     }
 
+    @Test
+    void writeOriginAcceptsMatchingReverseProxyHeadersAndRejectsMismatches() throws Exception {
+        StubController controller = new StubController();
+        byte[] body = "{\"certificate\":\"a.b.c\"}".getBytes(StandardCharsets.UTF_8);
+
+        HttpServletRequest tlsProxy = request("POST", body);
+        Mockito.when(tlsProxy.getHeader("Origin")).thenReturn("https://massdb.example");
+        Mockito.when(tlsProxy.getHeader("X-Forwarded-Proto")).thenReturn("https, http");
+        Mockito.when(tlsProxy.getHeader("X-Forwarded-Host")).thenReturn("massdb.example");
+        Mockito.when(tlsProxy.getHeader("Cookie")).thenReturn("PALO_SESSION_ID=abc");
+        Mockito.when(tlsProxy.getHeader(LicenseController.CSRF_HEADER)).thenReturn("1");
+        Assertions.assertEquals(200, controller.validate(tlsProxy, servletResponse).getStatusCode().value());
+
+        HttpServletRequest customPortProxy = request("POST", body);
+        Mockito.when(customPortProxy.getHeader("Origin")).thenReturn("https://[::1]:8443");
+        Mockito.when(customPortProxy.getHeader("X-Forwarded-Proto")).thenReturn("https");
+        Mockito.when(customPortProxy.getHeader("X-Forwarded-Host")).thenReturn("[::1]:8443");
+        Mockito.when(customPortProxy.getHeader("Cookie")).thenReturn("PALO_SESSION_ID=abc");
+        Mockito.when(customPortProxy.getHeader(LicenseController.CSRF_HEADER)).thenReturn("1");
+        Assertions.assertEquals(200, controller.validate(customPortProxy, servletResponse).getStatusCode().value());
+
+        HttpServletRequest mismatchOrigin = request("POST", body);
+        Mockito.when(mismatchOrigin.getHeader("Origin")).thenReturn("https://evil.example");
+        Mockito.when(mismatchOrigin.getHeader("X-Forwarded-Proto")).thenReturn("https");
+        Mockito.when(mismatchOrigin.getHeader("X-Forwarded-Host")).thenReturn("massdb.example");
+        Mockito.when(mismatchOrigin.getHeader("Cookie")).thenReturn("PALO_SESSION_ID=abc");
+        Mockito.when(mismatchOrigin.getHeader(LicenseController.CSRF_HEADER)).thenReturn("1");
+        ResponseEntity<?> rejected = controller.validate(mismatchOrigin, servletResponse);
+        Assertions.assertEquals(403, rejected.getStatusCode().value());
+        Assertions.assertEquals("CSRF_REJECTED", ((Map<?, ?>) rejected.getBody()).get("reason"));
+
+        HttpServletRequest badProto = request("POST", body);
+        Mockito.when(badProto.getHeader("Origin")).thenReturn("https://massdb.example");
+        Mockito.when(badProto.getHeader("X-Forwarded-Proto")).thenReturn("javascript");
+        Mockito.when(badProto.getHeader("X-Forwarded-Host")).thenReturn("massdb.example");
+        ResponseEntity<?> rejectedProto = controller.validate(badProto, servletResponse);
+        Assertions.assertEquals(403, rejectedProto.getStatusCode().value());
+        Assertions.assertEquals("CSRF_REJECTED", ((Map<?, ?>) rejectedProto.getBody()).get("reason"));
+    }
+
     private static class StubController extends LicenseController {
         final Env env = Mockito.mock(Env.class);
         boolean admin = true;

@@ -12,16 +12,21 @@
 
 services:
   massdb-fe:
+    profiles: ["fe", "all"]
     image: ${MASSDB_IMAGE:-massdb-sql:2.0.5}
-    platform: linux/arm64
     container_name: massdb-fe
-    network_mode: host
     restart: unless-stopped
     environment:
       SERVICE_ROLE: fe
-      FE_IP: ${FE_IP:?Set FE_IP to the FE server address}
-      PRIORITY_NETWORKS: ${PRIORITY_NETWORKS:-}
     volumes:
       - ./conf/fe:/opt/massdb-config/fe:ro
-      - ${DATA_ROOT:-./data}/fe/meta:/opt/apache-doris/fe/doris-meta
-      - ${DATA_ROOT:-./data}/fe/log:/opt/apache-doris/fe/log
+
+  massdb-be:
+    profiles: ["be", "all"]
+    image: ${MASSDB_IMAGE:-massdb-sql:2.0.5}
+    container_name: massdb-be
+    restart: unless-stopped
+    environment:
+      SERVICE_ROLE: be
+    volumes:
+      - ./conf/be:/opt/massdb-config/be:ro

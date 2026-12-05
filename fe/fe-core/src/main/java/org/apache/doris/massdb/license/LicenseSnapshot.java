@@ -295,4 +295,12 @@ public final class LicenseSnapshot {
     public long getMembershipVersion() {
         return membershipVersion;
     }
+
+    boolean isLicenseReady() {
+        return licenseReady;
+    }
+
+    boolean hasInvalidSlots() {
+        return invalidSlotsPresent;
+    }
 }

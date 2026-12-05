@@ -4,6 +4,79 @@ MassDB SQL is derived from Apache Doris. Upstream source baseline: `59de8c4c5240
 
 This inventory describes distribution changes, not a claim that all changes are owned by the company. Original Apache and third-party notices remain applicable. It supplements modification notices within editable files; it does not replace those notices.
 
+## Post-4.0.5 Phase 2: build/packaging hardening, Web UI refactor, and FE license/HTTP/SQL optimization (2026-12-05)
+
+Second phase of engineering review remediation covering `build-support/`, `docker-compose/`, `ui/`, and FE license /
+SQL redactor / HTTP integration layers (while preserving wire/JSON/SQL/HTTP API compatibility and `FeMetaVersion = 141`):
+
+- **Build support & source header audit** (`build-support/prepare-product-notices.py`,
+  `build-support/check-source-headers.py`, `build-support/test_product_notices.py`, `dist/source-headers.json`,
+  `.licenserc.yaml`):
+  - `prepare-product-notices.py`: reject path traversal (`..` / absolute paths) in `archiveExtractionReport`;
+    parallelize SHA-256 hashing with `ThreadPoolExecutor`, add thread-safe parent POM caching, reuse precomputed
+    digests across Java/UI/native packaging, verify customer FE JARs in a single in-memory pass, and avoid repeating
+    `check_ui()` multiple times during `assemble_package()`.
+  - `check-source-headers.py`: add git-diff coverage enforcement against `upstream.sourceCommit` (`59de8c4c524`) plus
+    untracked files so unregistered modified/new source files fail CI immediately; registered 16 previously omitted
+    upstream files in `dist/source-headers.json`.
+- **Docker Compose consolidation & port collision fix** (`docker-compose/{docker-compose.yml,docker-compose.override.yml,docker-compose.host.yml,conf/be/be.conf,README.md}`):
+  - Replace the three duplicated Compose files (`same-host`, `fe-host`, `be-host`) with a shared base
+    `docker-compose.yml` (removing hardcoded `platform: linux/arm64`), `docker-compose.override.yml` (configurable
+    bridge subnet/IP/ports), and `docker-compose.host.yml` (host networking).
+  - Resolve BE Arrow Flight SQL (`8050`) port collision with FE HTTPS (`8050`) by moving BE `arrow_flight_sql_port`
+    to `8051`.
+- **Web UI refactoring & bug fixes** (`ui/src/pages/license/index.tsx`, `ui/src/api/license.ts`, `ui/src/index.html`,
+  `ui/src/pages/playground/page-side/index.tsx`, `ui/src/pages/legal-notices/index.tsx`,
+  `ui/public/locales/{en-us,zh-cn}.json`, `ui/scripts/{license,legal-notices}.test.cjs`):
+  - Refactor `ui/src/pages/license/index.tsx` (727 -> 482 lines, replacing 23 fragmented hooks with `useReducer`):
+    fix `gapSeconds(null)` rendering `1970-01-01`, support 64-bit integer counts without precision loss, stop only
+    background polling on `visibilitychange` (preserving open dialogs and in-flight imports), transition immediately
+    to `exhausted` when next poll delay exceeds `POLL_BUDGET`, and only clear admin session on `403 ACCESS_DENIED`
+    (not `CSRF_REJECTED` or `HTTPS_REQUIRED`).
+  - `ui/src/api/license.ts` & locales: add `HTTPS_REQUIRED` and `LICENSE_STORE_UNAVAILABLE` safe reasons and i18n
+    messages.
+  - `ui/src/index.html`: move bootstrap script inside `<head>` and fix `massdbAppRoot()` for subpaths like `/doris/`
+    and nested playground routes.
+  - `ui/src/pages/playground/page-side/index.tsx` & `ui/src/pages/legal-notices/index.tsx`: guard `parseFloat` padding
+    and clamp resize width; cache successful notice responses with `AbortController` cancellation.
+- **FE License core deduplication, performance & HTTP/SQL hardening** (`LicenseCodec.java`, `LicenseVerifier.java`,
+  `LicenseClockRepairVerifier.java`, `LicenseTrustStore.java`, `LicenseConfirmationIds.java`,
+  `LicensePersistRecord.java`, `LicenseFeCompatibility.java`, `LicenseController.java`, `LicenseCommand.java`,
+  `LicenseClock.java`, `LicenseManager.java`, `LicenseSnapshot.java`, `ConnectProcessor.java`, `SqlDialectHelper.java`,
+  `NereidsParser.java`, `TableQueryPlanAction.java`, `CopyIntoAction.java`, `ESCatalogAction.java`,
+  `AgentTaskCleanupDaemon.java`):
+  - Extract shared `LicenseCodec` (strict Jackson `ObjectMapper`, strict UTF-8/ASCII decoding, canonical Base64URL,
+    compact JWS splitting, Ed25519 verification, SHA-256 hex encoding, canonical UUID parsing, bounded reads, and
+    overflow-safe `awaitAppliedVersion`), eliminating duplicated verification/parsing boilerplate across 8 classes.
+  - `LicenseTrustStore.requireSafeReplacement`: enforce cross-purpose key/ID reuse protection across all
+    `Purpose.values()` including `Purpose.TRUST`.
+  - `LicenseFeCompatibility`: probe distinct peer FE endpoints concurrently via bounded daemon `PROBE_EXECUTOR`
+    (with overflow-safe `System.nanoTime()` deadline arithmetic), preventing slow/unreachable peers from starving fast
+    peers.
+  - `LicenseManager`: switch background 1 Hz membership refreshes to event-driven (`membershipDirty` + 30 s fallback
+    reconciliation) and skip `prepareBaseActivation` membership reads when no pending certificate exists; deduplicate
+    `cancelIfQueued()`.
+  - `LicenseController.checkWriteOrigin`: support reverse-proxy `X-Forwarded-Proto` / `X-Forwarded-Host` /
+    `X-Forwarded-Port` (including IPv6 literals) with strict scheme/host/port validation while retaining exact
+    same-origin and CSRF header checks.
+  - `LicenseClock`: remove dead write-only fields `Anchor.wallMillis` and `Anchor.wallSampleStartNanos`.
+  - SQL redactor hot path (`ConnectProcessor`, `SqlDialectHelper`, `NereidsParser`): skip `requiresNativeParser` on
+    default Doris dialect (and outside PL/SQL procedures) and defer `isSensitive()` in `parseAllTokens()` to a lazy
+    ANTLR lexer error listener so valid Doris SQL performs zero redactor scans.
+  - HTTP integration (`TableQueryPlanAction`, `CopyIntoAction`, `ESCatalogAction`, `AgentTaskCleanupDaemon`): redact
+    SQL and request bodies in `TableQueryPlanAction` and `CopyIntoAction` logs/error responses; defer `ESCatalogAction`
+    body reads until after auth, HTTPS redirect, and `LicenseQueryGuard.checkProtectedRead()` with a 16 MiB size cap
+    (HTTP 413); remove the unreachable `PublishVersionTask.getSuccTablets() == null` defensive block from
+    `AgentTaskCleanupDaemon` (restoring exact upstream parity).
+- **Validation**:
+  - **FE**: Checkstyle 0 violations (`fe-core`); 409/409 passing across 35 unit/admission suites + 3/3 passing in
+    `LicenseRealAdmissionTest` (412/412 total, including 6 new Phase 2 regression tests).
+  - **Web UI**: `npm run build` clean, `npm run check:notices` clean, `npm run test:legal` 4/4 passing,
+    `npm run test:license` 58/58 passing.
+  - **Build support & Headers**: `build-support/test_product_notices.py` 35/35 passing;
+    `build-support/check-source-headers.py` clean (`0 pending, 4 independent Apache, 97 company commercial, 140 upstream`);
+    `git diff --check` clean.
+
 ## Post-4.0.5 review remediation, benchmark cleanup, and Python HDFS backup rewrite (2026-12-05)
 
 Follow-up engineering review remediation across the post-4.0.5 additions:

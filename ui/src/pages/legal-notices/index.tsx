@@ -12,27 +12,36 @@ import { branding } from 'Src/constants/branding';
 import { getBasePath, checkLogin } from 'Src/utils/utils';
 import styles from './index.less';
 
+const noticeCache = new Map<string, string>();
+
 function NoticeReader({ file, label }: { file: string; label: string }) {
     const { t } = useTranslation();
     const [expanded, setExpanded] = useState(false);
-    const [text, setText] = useState('');
-    const [error, setError] = useState(false);
     const url = `${getBasePath()}/legal/${file}`;
+    const [text, setText] = useState(() => noticeCache.get(url) || '');
+    const [error, setError] = useState(false);
     useEffect(() => {
         if (!expanded) return;
-        let active = true;
+        const cached = noticeCache.get(url);
+        if (cached !== undefined) {
+            setError(false);
+            setText(cached);
+            return;
+        }
+        const abort = new AbortController();
         setError(false);
         setText('');
-        fetch(url).then(async response => {
+        fetch(url, { signal: abort.signal }).then(async response => {
             const contentType = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
             const body = await response.text();
             if (!response.ok || contentType !== 'text/plain' || !body.trim()
                 || /<html[\s>]/i.test(body.slice(0, 1000))) {
                 throw new Error('Notice unavailable');
             }
-            if (active) setText(body);
-        }).catch(() => { if (active) setError(true); });
-        return () => { active = false; };
+            noticeCache.set(url, body);
+            if (!abort.signal.aborted) setText(body);
+        }).catch(() => { if (!abort.signal.aborted) setError(true); });
+        return () => abort.abort();
     }, [expanded, url]);
     return (
         <section className={styles.reader}>

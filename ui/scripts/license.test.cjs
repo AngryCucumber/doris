@@ -1276,6 +1276,44 @@ test('P2U License browser contracts (controlled API, not FE integration)', { tim
             assert.equal(f.count(''), 1, 'UNKNOWN must not refresh details as a successful import');
             assert.match(await f.id('license-receipt').innerText(), /UNKNOWN|unknown|无法确认/);
         });
+
+        await run('U09-phase2-ui-regressions', async f => {
+            f.model.status = {
+                ...snapshot(),
+                replay_gaps: '9007199254740993',
+                recent_replay_gaps: [{ journal_id: 42, op_code: 10006, kind: 'RECORD_VERSION_GAP', wall_millis: null }],
+            };
+            await f.enter();
+            assert.equal(await f.id('license-diagnostics-state').getAttribute('data-diagnostics-state'), 'notice',
+                '64-bit replay_gaps count above MAX_SAFE_INTEGER must trigger notice');
+            const gaps = await f.id('license-replay-gaps').innerText();
+            assert.doesNotMatch(gaps, /1970-01-01/, 'null wall_millis must not render as 1970 epoch');
+
+            // Hiding tab while typing in import modal must not wipe the input.
+            await f.open(certificate);
+            await f.page.evaluate(() => {
+                Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+                document.dispatchEvent(new Event('visibilitychange'));
+                Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+                document.dispatchEvent(new Event('visibilitychange'));
+            });
+            assert.equal(await f.id('license-certificate-input').inputValue(), certificate,
+                'tab switch must not clear open certificate input');
+
+            // Non-auth 403 (CSRF_REJECTED) must show error without clearing the admin session.
+            f.model.validate = { status: 403, body: errorBody('CSRF_REJECTED') };
+            await f.id('license-validate').click();
+            await f.id('license-error').waitFor();
+            assert.match(await f.id('license-error').innerText(), /CSRF_REJECTED · HTTP 403/);
+            assert.equal(await f.id('license-active').count(), 1, 'CSRF_REJECTED must not clear admin snapshot');
+
+            // LICENSE_STORE_UNAVAILABLE must pass SAFE_REASONS whitelist.
+            f.model.validate = { status: 503, body: errorBody('LICENSE_STORE_UNAVAILABLE') };
+            await f.id('license-validate').click();
+            await eventually(async () => /LICENSE_STORE_UNAVAILABLE/.test(await f.id('license-error').innerText()),
+                'LICENSE_STORE_UNAVAILABLE must surface as its exact reason code');
+            await f.id('license-import-cancel').click();
+        });
     } finally {
         await browser.close();
     }

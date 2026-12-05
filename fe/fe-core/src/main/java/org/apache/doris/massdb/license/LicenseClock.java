@@ -244,20 +244,16 @@ public final class LicenseClock {
         private final AtomicLong confirmedOffsetMillis;
         /** Confirmed progress or the unconfirmed startup candidate, whichever is larger; admission only. */
         private final AtomicLong admissionOffsetMillis;
-        private final long wallMillis;
         private final long monotonicNanos;
-        private final long wallSampleStartNanos;
         private final AtomicBoolean rollbackSuspect;
         private final AtomicBoolean startupSuspect;
 
-        private Anchor(Facts facts, long confirmedMillis, long admissionMillis, long wallMillis, long monotonicNanos,
-                long wallSampleStartNanos, boolean startupSuspect) {
+        private Anchor(Facts facts, long confirmedMillis, long admissionMillis, long monotonicNanos,
+                boolean startupSuspect) {
             this.facts = facts;
             this.confirmedOffsetMillis = new AtomicLong(confirmedMillis);
             this.admissionOffsetMillis = new AtomicLong(Math.max(confirmedMillis, admissionMillis));
-            this.wallMillis = wallMillis;
             this.monotonicNanos = monotonicNanos;
-            this.wallSampleStartNanos = wallSampleStartNanos;
             this.rollbackSuspect = new AtomicBoolean(false);
             this.startupSuspect = new AtomicBoolean(startupSuspect);
         }
@@ -266,9 +262,7 @@ public final class LicenseClock {
             this.facts = facts;
             this.confirmedOffsetMillis = prior.confirmedOffsetMillis;
             this.admissionOffsetMillis = prior.admissionOffsetMillis;
-            this.wallMillis = prior.wallMillis;
             this.monotonicNanos = prior.monotonicNanos;
-            this.wallSampleStartNanos = prior.wallSampleStartNanos;
             this.rollbackSuspect = prior.rollbackSuspect;
             this.startupSuspect = prior.startupSuspect;
         }
@@ -654,7 +648,7 @@ public final class LicenseClock {
             // A wall clock ahead of the watermark counts for admission at once (restarting buys nothing) but
             // is confirmed into watermarks only after the settling period.
             pending = new Pending(bounded, after, true);
-            return new Anchor(facts, facts.highWaterMillis, bounded, bounded, after, before, suspect);
+            return new Anchor(facts, facts.highWaterMillis, bounded, after, suspect);
         }
         pending = null;
         // A repair on a follower (or with an unpaired sample) anchors strictly on the committed corrected time
@@ -663,7 +657,7 @@ public final class LicenseClock {
         long confirmed = (startup || !enforced || !paired)
                 ? facts.highWaterMillis
                 : Math.max(bounded, facts.highWaterMillis);
-        return new Anchor(facts, confirmed, confirmed, bounded, after, paired ? before : after, suspect);
+        return new Anchor(facts, confirmed, confirmed, after, suspect);
     }
 
     private long read(Anchor current, boolean admission) {

@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: LicenseRef-MassDB-Commercial
 // Use is governed by LICENSE-MASSDB.txt and a separate agreement with the company.
 // Upstream and third-party components retain their respective licenses.
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useReducer, useRef } from 'react';
 import { Alert, Button, Input, Modal, Tag, Typography } from 'antd';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
@@ -16,63 +16,53 @@ import {
 } from './model';
 import styles from './index.less';
 
+const TIME_FIELDS = new Set(['expires_at', 'not_before', 'trusted_utc', 'confirmed_utc']);
+const CERT_FIELDS = ['license_id', 'customer_id', 'issuer', 'edition', 'sequence', 'not_before',
+    'expires_at', 'max_fe_nodes', 'max_be_nodes', 'features', 'fingerprint'];
+const SUBMISSION_STATES = new Set(['APPLIED', 'COMMITTED', 'NOT_SUBMITTED', 'UNKNOWN']);
+const SLOT_REASONS = new Set(['UNTRUSTED_KEY', 'INVALID_SIGNATURE', 'DEPLOYMENT_MISMATCH', 'SEQUENCE_ABOVE_HIGHEST',
+    'VERSION_ABOVE_LICENSE_VERSION', 'INVALID_SLOT', 'VERIFICATION_UNAVAILABLE', 'UNSUPPORTED_SCHEMA',
+    'UNSUPPORTED_POLICY', 'INVALID_COMPACT', 'INVALID_JSON', 'INVALID_HEADER', 'INVALID_CLAIMS']);
+const GAP_KINDS = new Set(['FORCE_SKIP_JOURNAL_ID', 'REPLAY_EXCEPTION_SKIPPED', 'IMAGE_MODULE_MISSING',
+    'RECORD_VERSION_GAP', 'DEPLOYMENT_RESET', 'LEGACY_IMAGE_FLAG']);
+const CLOCK_ALERT: Record<string, 'success' | 'info' | 'warning' | 'error'> = {
+    normal: 'success', pending: 'info', pendingStartup: 'info', unavailable: 'info',
+    slowReported: 'warning', slowSettling: 'warning', rejecting: 'error', committed: 'error',
+};
+const NON_AUTH_403_REASONS = new Set(['CSRF_REJECTED', 'HTTPS_REQUIRED']);
+const REASON_PATTERN = /^[A-Z][A-Z0-9_]{1,79}$/;
+
+function seconds(value: any): number | null {
+    if (value === null || value === undefined || value === '') return null;
+    const number = Number(value);
+    return Number.isFinite(number) && number >= 0 ? Math.floor(number) : null;
+}
+
+function gapSeconds(value: any): number | null {
+    const millis = seconds(value);
+    return millis !== null ? Math.floor(millis / 1000) : null;
+}
+
+function hasPositiveCount(value: any): boolean {
+    if (typeof value === 'number') return Number.isFinite(value) && value > 0;
+    return typeof value === 'string' && /^[1-9]\d*$/.test(value);
+}
+
 function TimeValue({ value }: { value: any }) {
     const { t } = useTranslation();
     const time = timestamp(value);
     return time ? <span><span>{time.utc}</span><small>{t('license.localTime')}: {time.local}</small></span> : <span>—</span>;
 }
 
-const TIME_FIELDS = ['expires_at', 'not_before', 'trusted_utc', 'confirmed_utc'];
-
 function Fields({ value, names }: { value: LicenseFields; names: string[] }) {
     const { t } = useTranslation();
     return <dl className={styles.fields}>{names.map(name => <React.Fragment key={name}>
         <dt>{t(`license.fields.${name}`)}</dt>
-        <dd>{TIME_FIELDS.includes(name) ? <TimeValue value={value[name]} />
+        <dd>{TIME_FIELDS.has(name) ? <TimeValue value={value[name]} />
             : typeof value[name] === 'boolean' ? t(`license.boolean.${value[name]}`) : displayValue(value[name])}</dd>
     </React.Fragment>)}</dl>;
 }
 
-function changeText(change: LicenseFields): { [key: string]: any } {
-    const previous = timestamp(change.previous_expires_at);
-    const current = timestamp(change.expires_at);
-    return {
-        previous: previous ? previous.utc : displayValue(change.previous_expires_at),
-        current: current ? current.utc : displayValue(change.expires_at),
-        gap: displayValue(change.gap_seconds), previousLimit: displayValue(change.previous_limit),
-        limit: displayValue(change.limit), licenseId: displayValue(change.license_id),
-        sequence: displayValue(change.sequence), features: displayValue(change.features),
-    };
-}
-
-/** Server facts about what a replacement changes; they inform the operator and never change admission. */
-function ChangeList({ changes, testId }: { changes: any; testId: string }) {
-    const { t } = useTranslation();
-    if (!Array.isArray(changes)) return null;
-    return <div className={styles.changes} data-testid={testId}
-        data-change-codes={changes.map(change => change.code).join(',')}>
-        {changes.length === 0 ? <p className={styles.muted}>{t('license.changes.none')}</p> : <>
-            <Alert type="warning" showIcon message={t('license.changes.title')} description={t('license.changes.warning')} />
-            <ul>{changes.map((change, index) => <li key={index} data-change-code={change.code}>
-                <Tag color="orange">{change.code}</Tag>
-                <span>{t(`license.changes.codes.${change.code}`, { defaultValue: change.code, ...changeText(change) })}</span>
-            </li>)}</ul>
-        </>}
-    </div>;
-}
-
-function CertificateCard({ name, certificate }: { name: string; certificate: LicenseFields | null }) {
-    const { t } = useTranslation();
-    return <section className={styles.card} data-testid={`license-${name}`}>
-        <h2>{t(`license.${name}`)}</h2>
-        {certificate ? <Fields value={certificate} names={[
-            'license_id', 'customer_id', 'issuer', 'edition', 'sequence', 'not_before', 'expires_at',
-            'max_fe_nodes', 'max_be_nodes', 'features', 'fingerprint',
-        ]} /> : <p className={styles.muted}>{t('license.noCertificate')}</p>}
-    </section>;
-}
-
-/** One labelled fact with a plain-language note under it. */
 function Fact({ name, help, children }: { name: string; help?: string; children: React.ReactNode }) {
     const { t } = useTranslation();
     return <>
@@ -81,17 +71,45 @@ function Fact({ name, help, children }: { name: string; help?: string; children:
     </>;
 }
 
-function seconds(value: any): number | null {
-    const number = Number(value);
-    return value !== null && value !== undefined && Number.isFinite(number) && number >= 0 ? Math.floor(number) : null;
+function ChangeList({ changes, testId }: { changes: any; testId: string }) {
+    const { t } = useTranslation();
+    if (!Array.isArray(changes)) return null;
+    return <div className={styles.changes} data-testid={testId}
+        data-change-codes={changes.map(c => c.code).join(',')}>
+        {changes.length === 0 ? <p className={styles.muted}>{t('license.changes.none')}</p> : <>
+            <Alert type="warning" showIcon message={t('license.changes.title')} description={t('license.changes.warning')} />
+            <ul>{changes.map((c, index) => {
+                const prev = timestamp(c.previous_expires_at);
+                const curr = timestamp(c.expires_at);
+                return <li key={index} data-change-code={c.code}>
+                    <Tag color="orange">{c.code}</Tag>
+                    <span>{t(`license.changes.codes.${c.code}`, {
+                        defaultValue: c.code,
+                        previous: prev ? prev.utc : displayValue(c.previous_expires_at),
+                        current: curr ? curr.utc : displayValue(c.expires_at),
+                        gap: displayValue(c.gap_seconds), previousLimit: displayValue(c.previous_limit),
+                        limit: displayValue(c.limit), licenseId: displayValue(c.license_id),
+                        sequence: displayValue(c.sequence), features: displayValue(c.features),
+                    })}</span>
+                </li>;
+            })}</ul>
+        </>}
+    </div>;
 }
 
-/** Facts that identify this cluster's licensing: what an operator quotes to the issuer or checks before an import. */
+function CertificateCard({ name, certificate }: { name: string; certificate: LicenseFields | null }) {
+    const { t } = useTranslation();
+    return <section className={styles.card} data-testid={`license-${name}`}>
+        <h2>{t(`license.${name}`)}</h2>
+        {certificate ? <Fields value={certificate} names={CERT_FIELDS} />
+            : <p className={styles.muted}>{t('license.noCertificate')}</p>}
+    </section>;
+}
+
 function DeploymentCard({ snapshot }: { snapshot: LicenseFields }) {
     const { t } = useTranslation();
     const id = typeof snapshot.deployment_id === 'string' && snapshot.deployment_id ? snapshot.deployment_id : null;
-    const fe = snapshot.base_max_fe_nodes;
-    const be = snapshot.base_max_be_nodes;
+    const { base_max_fe_nodes: fe, base_max_be_nodes: be } = snapshot;
     return <section className={styles.card} data-testid="license-deployment"><h2>{t('license.deployment')}</h2>
         <dl className={styles.fields}>
             <Fact name="deployment_id" help={t('license.help.deployment_id')}>
@@ -107,48 +125,35 @@ function DeploymentCard({ snapshot }: { snapshot: LicenseFields }) {
     </section>;
 }
 
-/**
- * The state of this FE's license time in one sentence, from the same facts the server reports. Rejection follows
- * LicenseClock.isSuspect(): a committed suspicion everywhere, a local one only on the master after its settling period.
- */
-function clockState(snapshot: LicenseFields): string {
-    if (snapshot.confirmed_utc === null || snapshot.confirmed_utc === undefined) return 'unavailable';
-    if (snapshot.clock_committed_suspect === true) return 'committed';
-    if (snapshot.clock_local_suspect === true) {
-        if (snapshot.clock_enforced !== true) return 'slowReported';
-        return snapshot.clock_settled === true ? 'rejecting' : 'slowSettling';
+function clockState(s: LicenseFields): string {
+    if (s.confirmed_utc === null || s.confirmed_utc === undefined) return 'unavailable';
+    if (s.clock_committed_suspect === true) return 'committed';
+    if (s.clock_local_suspect === true) {
+        return s.clock_enforced !== true ? 'slowReported' : s.clock_settled === true ? 'rejecting' : 'slowSettling';
     }
-    if ((seconds(snapshot.clock_pending_forward_seconds) || 0) === 0) return 'normal';
-    // A boot clock ahead of the record already counts for this FE's admission; an in-process jump does not.
-    return snapshot.clock_pending_startup === true ? 'pendingStartup' : 'pending';
+    if ((seconds(s.clock_pending_forward_seconds) || 0) === 0) return 'normal';
+    return s.clock_pending_startup === true ? 'pendingStartup' : 'pending';
 }
 
-const CLOCK_ALERT: { [state: string]: 'success' | 'info' | 'warning' | 'error' } = {
-    normal: 'success', pending: 'info', pendingStartup: 'info', unavailable: 'info', slowReported: 'warning', slowSettling: 'warning',
-    rejecting: 'error', committed: 'error',
-};
-
-/** This FE's license time: a one-sentence state, then the facts behind it in plain words. */
 function ClockCard({ snapshot }: { snapshot: LicenseFields }) {
     const { t } = useTranslation();
     const duration = (value: any) => {
         const total = seconds(value);
         if (total === null) return displayValue(value);
-        const h = Math.floor(total / 3600);
-        const m = Math.floor((total % 3600) / 60);
-        const s = total % 60;
+        const h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
         return h > 0 ? t('license.duration.hours', { h, m }) : m > 0 ? t('license.duration.minutes', { m, s })
             : t('license.duration.seconds', { s });
     };
-    const yesNo = (value: any) => typeof value === 'boolean' ? t(`license.boolean.${value}`) : '—';
+    const yesNo = (v: any) => typeof v === 'boolean' ? t(`license.boolean.${v}`) : '—';
     const state = clockState(snapshot);
     const forward = seconds(snapshot.clock_pending_forward_seconds) || 0;
     const verdict = typeof snapshot.clock_peer_verdict === 'string'
         ? t(`license.verdict.${snapshot.clock_peer_verdict}`, { defaultValue: snapshot.clock_peer_verdict }) : '—';
     return <section className={styles.card} data-testid="license-clock"><h2>{t('license.clock')}</h2>
         <Alert type={CLOCK_ALERT[state]} showIcon data-testid="license-clock-state" data-clock-state={state}
-            message={t(`license.clockStates.${state}`, { forward: duration(forward),
-                age: duration(snapshot.clock_pending_age_seconds) })} />
+            message={t(`license.clockStates.${state}`, {
+                forward: duration(forward), age: duration(snapshot.clock_pending_age_seconds),
+            })} />
         <dl className={styles.fields}>
             <Fact name="confirmed_utc" help={t('license.help.confirmed_utc')}><TimeValue value={snapshot.confirmed_utc} /></Fact>
             <Fact name="clock_peer_verdict">{verdict}</Fact>
@@ -166,23 +171,12 @@ function ClockCard({ snapshot }: { snapshot: LicenseFields }) {
     </section>;
 }
 
-function gapSeconds(value: any): number | null {
-    const millis = Number(value);
-    return Number.isFinite(millis) && millis >= 0 ? Math.floor(millis / 1000) : null;
-}
-
-const SUBMISSION_STATES = ['APPLIED', 'COMMITTED', 'NOT_SUBMITTED', 'UNKNOWN'];
-
-/**
- * A receipt in one sentence: whether that import took effect and what to do next. The codes and versions stay on one
- * line below it for support; they are what SHOW LICENSE IMPORT and the API return.
- */
 function ReceiptResult({ receipt }: { receipt: LicenseResponse }) {
     const { t, i18n } = useTranslation();
     const body = receipt.body;
-    const status = typeof body.submission_status === 'string' && SUBMISSION_STATES.includes(body.submission_status)
+    const status = typeof body.submission_status === 'string' && SUBMISSION_STATES.has(body.submission_status)
         ? body.submission_status : null;
-    const reason = typeof body.reason === 'string' && /^[A-Z][A-Z0-9_]{1,79}$/.test(body.reason) ? body.reason : null;
+    const reason = typeof body.reason === 'string' && REASON_PATTERN.test(body.reason) ? body.reason : null;
     const explained = status === 'NOT_SUBMITTED' && reason && i18n.exists(`license.errors.${reason}`)
         ? t(`license.errors.${reason}`) : '';
     const details = [displayValue(body.submission_status), reason,
@@ -200,27 +194,13 @@ function ReceiptResult({ receipt }: { receipt: LicenseResponse }) {
     </div>;
 }
 
-const SLOT_REASONS = ['UNTRUSTED_KEY', 'INVALID_SIGNATURE', 'DEPLOYMENT_MISMATCH', 'SEQUENCE_ABOVE_HIGHEST',
-    'VERSION_ABOVE_LICENSE_VERSION', 'INVALID_SLOT', 'VERIFICATION_UNAVAILABLE', 'UNSUPPORTED_SCHEMA', 'UNSUPPORTED_POLICY',
-    'INVALID_COMPACT', 'INVALID_JSON', 'INVALID_HEADER', 'INVALID_CLAIMS'];
-const GAP_KINDS = ['FORCE_SKIP_JOURNAL_ID', 'REPLAY_EXCEPTION_SKIPPED', 'IMAGE_MODULE_MISSING', 'RECORD_VERSION_GAP',
-    'DEPLOYMENT_RESET', 'LEGACY_IMAGE_FLAG'];
-
-function count(value: any): number {
-    const number = Number(value);
-    return Number.isSafeInteger(number) && number > 0 ? number : 0;
-}
-
-/**
- * Whether this FE can verify every certificate and has every license record, in one sentence, then the facts. The
- * codes stay next to the plain words: they are what fe.log and SHOW LICENSE print. Facts only, no actions.
- */
 function DiagnosticsCard({ snapshot }: { snapshot: LicenseFields }) {
     const { t } = useTranslation();
     const slots: LicenseFields[] = Array.isArray(snapshot.invalid_slots) ? snapshot.invalid_slots : [];
     const gaps: LicenseFields[] = Array.isArray(snapshot.recent_replay_gaps) ? snapshot.recent_replay_gaps : [];
     const state = slots.length > 0 ? 'needsAction'
-        : count(snapshot.replay_gaps) > 0 || count(snapshot.ignored_records) > 0 || gaps.length > 0 ? 'notice' : 'normal';
+        : hasPositiveCount(snapshot.replay_gaps) || hasPositiveCount(snapshot.ignored_records) || gaps.length > 0
+            ? 'notice' : 'normal';
     const digest = typeof snapshot.trust_sha256 === 'string' && /^[0-9a-f]{64}$/.test(snapshot.trust_sha256)
         ? snapshot.trust_sha256 : null;
     return <section className={styles.card} data-testid="license-diagnostics"><h2>{t('license.diagnostics')}</h2>
@@ -239,7 +219,7 @@ function DiagnosticsCard({ snapshot }: { snapshot: LicenseFields }) {
         {slots.length === 0 ? <p className={styles.muted}>{t('license.noInvalidSlots')}</p> : <div className={styles.changes}>
             <Alert type="warning" showIcon message={t('license.invalidSlotsWarning')} />
             <ul data-testid="license-invalid-slots">{slots.map((slot, index) => <li key={index}>
-                <Tag color="red">{t(`license.slotReasons.${SLOT_REASONS.includes(slot.reason) ? slot.reason : 'OTHER'}`)}</Tag>
+                <Tag color="red">{t(`license.slotReasons.${SLOT_REASONS.has(slot.reason) ? slot.reason : 'OTHER'}`)}</Tag>
                 <span>{t('license.slotLine', { slot: t(`license.slots.${slot.slot}`, { defaultValue: slot.slot }),
                     code: slot.reason, keyId: displayValue(slot.key_id) })}</span>
             </li>)}</ul>
@@ -250,7 +230,7 @@ function DiagnosticsCard({ snapshot }: { snapshot: LicenseFields }) {
                 const time = timestamp(gapSeconds(gap.wall_millis));
                 const journal = Number(gap.journal_id);
                 return <li key={index}>
-                    <Tag color="orange">{t(`license.gapKinds.${GAP_KINDS.includes(gap.kind) ? gap.kind : 'OTHER'}`)}</Tag>
+                    <Tag color="orange">{t(`license.gapKinds.${GAP_KINDS.has(gap.kind) ? gap.kind : 'OTHER'}`)}</Tag>
                     <span>{Number.isFinite(journal) && journal >= 0
                         ? `${t('license.gapLine', { journal: displayValue(gap.journal_id), opCode: displayValue(gap.op_code) })} \u00b7 ` : ''}
                         {gap.kind}{time ? ` \u00b7 ${time.utc}` : ''}</span>
@@ -260,197 +240,229 @@ function DiagnosticsCard({ snapshot }: { snapshot: LicenseFields }) {
     </section>;
 }
 
+interface PageState {
+    snapshot: LicenseFields | null;
+    busy: boolean;
+    error: LicenseResponse | null;
+    notice: string;
+    dialog: boolean;
+    input: string;
+    validation: LicenseResponse | null;
+    fingerprint: string;
+    receipt: LicenseResponse | null;
+    importChanges: LicenseFields[] | null;
+    pollStatus: string;
+    cooldown: number;
+}
+
+const INITIAL_STATE: PageState = {
+    snapshot: null, busy: false, error: null, notice: '', dialog: false, input: '',
+    validation: null, fingerprint: '', receipt: null, importChanges: null, pollStatus: 'idle', cooldown: 0,
+};
+
+type Action =
+    | { type: 'patch'; patch: Partial<PageState> }
+    | { type: 'clearInput' }
+    | { type: 'resetSession'; error?: LicenseResponse | null };
+
+function reducer(state: PageState, action: Action): PageState {
+    if (action.type === 'clearInput') return { ...state, input: '', validation: null, dialog: false };
+    if (action.type === 'resetSession') {
+        return { ...INITIAL_STATE, pollStatus: 'stopped', notice: 'sessionChanged', error: action.error || null };
+    }
+    return { ...state, ...action.patch };
+}
+
 export default function LicensePage() {
     const { t } = useTranslation();
-    const [snapshot, setSnapshot] = useState<LicenseFields | null>(null);
-    const [busy, setBusy] = useState(false);
-    const [error, setError] = useState<LicenseResponse | null>(null);
-    const [notice, setNotice] = useState('');
-    const [dialog, setDialog] = useState(false);
-    const [input, setInput] = useState('');
-    const [validation, setValidation] = useState<LicenseResponse | null>(null);
-    const [fingerprint, setFingerprint] = useState('');
-    const [receipt, setReceipt] = useState<LicenseResponse | null>(null);
-    // Import responses carry the committed decision's changes; receipt queries do not, so keep them apart.
-    const [importChanges, setImportChanges] = useState<LicenseFields[] | null>(null);
-    const [pollStatus, setPollStatus] = useState('idle');
-    const [cooldown, setCooldown] = useState(0);
-    const mounted = useRef(false);
-    const generation = useRef(0);
-    const busyRef = useRef(false);
-    const controller = useRef<AbortController | null>(null);
-    const timer = useRef<number | null>(null);
-    const deadlineTimer = useRef<number | null>(null);
-    const cooldownTimer = useRef<number | null>(null);
-    const retryAt = useRef(0);
+    const [state, dispatch] = useReducer(reducer, INITIAL_STATE);
     const fileInput = useRef<HTMLInputElement | null>(null);
-    const fileReader = useRef<FileReader | null>(null);
-    const inputGeneration = useRef(0);
-    const administrator = snapshot !== null && snapshot.administrator === true;
+    const work = useRef({
+        mounted: false, generation: 0, busy: false, inFlightKind: null as 'poll' | 'other' | null,
+        pollActive: false, controller: null as AbortController | null,
+        timer: null as number | null, deadlineTimer: null as number | null, cooldownTimer: null as number | null,
+        retryAt: 0, fileReader: null as FileReader | null, inputGeneration: 0,
+    });
+    const administrator = state.snapshot !== null && state.snapshot.administrator === true;
+    const patch = (p: Partial<PageState>) => dispatch({ type: 'patch', patch: p });
+
+    function abortFileReader() {
+        const w = work.current;
+        w.inputGeneration++;
+        if (w.fileReader && w.fileReader.readyState === FileReader.LOADING) w.fileReader.abort();
+        w.fileReader = null;
+        if (fileInput.current) fileInput.current.value = '';
+    }
 
     function clearInput() {
-        inputGeneration.current++;
-        if (fileReader.current && fileReader.current.readyState === FileReader.LOADING) fileReader.current.abort();
-        fileReader.current = null;
-        if (fileInput.current) fileInput.current.value = '';
-        setInput('');
-        setValidation(null);
-        setDialog(false);
+        abortFileReader();
+        dispatch({ type: 'clearInput' });
+    }
+
+    function clearPollTimers() {
+        const w = work.current;
+        if (w.timer !== null) window.clearTimeout(w.timer);
+        if (w.deadlineTimer !== null) window.clearTimeout(w.deadlineTimer);
+        w.timer = null;
+        w.deadlineTimer = null;
     }
 
     function cancelWork() {
-        generation.current++;
-        if (timer.current !== null) window.clearTimeout(timer.current);
-        if (deadlineTimer.current !== null) window.clearTimeout(deadlineTimer.current);
-        timer.current = null;
-        deadlineTimer.current = null;
-        if (controller.current) controller.current.abort();
-        controller.current = null;
-        busyRef.current = false;
-        if (mounted.current) setBusy(false);
+        const w = work.current;
+        w.generation++;
+        w.pollActive = false;
+        clearPollTimers();
+        if (w.controller) w.controller.abort();
+        w.controller = null;
+        w.inFlightKind = null;
+        w.busy = false;
+        if (w.mounted) patch({ busy: false });
     }
 
-    function clearSession() {
+    function stopPollingOnly() {
+        const w = work.current;
+        const wasPolling = w.pollActive || w.timer !== null || w.deadlineTimer !== null || w.inFlightKind === 'poll';
+        if (!wasPolling) return;
+        w.pollActive = false;
+        clearPollTimers();
+        if (w.inFlightKind === 'poll') {
+            w.generation++;
+            if (w.controller) w.controller.abort();
+            w.controller = null;
+            w.inFlightKind = null;
+            w.busy = false;
+            if (w.mounted) patch({ busy: false, pollStatus: 'stopped' });
+        } else {
+            w.generation++;
+            if (w.mounted) patch({ pollStatus: 'stopped' });
+        }
+    }
+
+    function clearSession(error: LicenseResponse | null = null) {
+        const w = work.current;
         cancelWork();
-        clearInput();
-        setSnapshot(null);
-        setReceipt(null);
-        setImportChanges(null);
-        setFingerprint('');
-        setError(null);
-        setPollStatus('stopped');
-        setNotice('sessionChanged');
-        if (cooldownTimer.current !== null) window.clearTimeout(cooldownTimer.current);
-        cooldownTimer.current = null;
-        retryAt.current = 0;
-        setCooldown(0);
+        abortFileReader();
+        if (w.cooldownTimer !== null) window.clearTimeout(w.cooldownTimer);
+        w.cooldownTimer = null;
+        w.retryAt = 0;
+        dispatch({ type: 'resetSession', error });
     }
 
     function retainRetryAfter(response: LicenseResponse) {
+        const w = work.current;
         if (response.retryAfterSeconds === null || response.retryAfterSeconds <= 0) return;
-        retryAt.current = Math.max(retryAt.current, performance.now() + response.retryAfterSeconds * 1000);
-        setCooldown(response.retryAfterSeconds);
-        if (cooldownTimer.current !== null) window.clearTimeout(cooldownTimer.current);
-        cooldownTimer.current = window.setTimeout(() => {
-            if (mounted.current) setCooldown(0);
-        }, Math.max(0, retryAt.current - performance.now()));
+        w.retryAt = Math.max(w.retryAt, performance.now() + response.retryAfterSeconds * 1000);
+        patch({ cooldown: response.retryAfterSeconds });
+        if (w.cooldownTimer !== null) window.clearTimeout(w.cooldownTimer);
+        w.cooldownTimer = window.setTimeout(() => {
+            if (w.mounted) patch({ cooldown: 0 });
+        }, Math.max(0, w.retryAt - performance.now()));
     }
 
-    async function request(path: string, run: number, certificate?: string): Promise<LicenseResponse | null> {
-        if (busyRef.current || !mounted.current || run !== generation.current) return null;
+    async function request(path: string, run: number, certificate?: string,
+        kind: 'poll' | 'other' = 'other'): Promise<LicenseResponse | null> {
+        const w = work.current;
+        if (w.busy || !w.mounted || run !== w.generation) return null;
         const abort = new AbortController();
-        controller.current = abort;
-        busyRef.current = true;
-        setBusy(true);
-        // Every individual request is bounded; the polling deadline can abort it earlier.
+        w.controller = abort;
+        w.inFlightKind = kind;
+        w.busy = true;
+        patch({ busy: true });
         const timeout = window.setTimeout(() => abort.abort(), 30000);
         try {
             const response = await licenseRequest(path, abort.signal, certificate);
-            if (!mounted.current || run !== generation.current) return null;
+            if (!w.mounted || run !== w.generation) return null;
             retainRetryAfter(response);
-            if (response.httpStatus === 401 || response.httpStatus === 403) {
-                clearSession();
-                setError(response);
+            const reason = typeof response.body.reason === 'string' ? response.body.reason : '';
+            if (response.httpStatus === 401
+                || (response.httpStatus === 403 && !NON_AUTH_403_REASONS.has(reason))) {
+                clearSession(response);
                 return null;
             }
             return response;
         } finally {
             window.clearTimeout(timeout);
-            if (run === generation.current) {
-                controller.current = null;
-                busyRef.current = false;
-                if (mounted.current) setBusy(false);
+            if (run === w.generation) {
+                w.controller = null;
+                w.inFlightKind = null;
+                w.busy = false;
+                if (w.mounted) patch({ busy: false });
             }
         }
     }
 
     function networkFailure(run: number) {
-        if (!mounted.current || run !== generation.current) return;
+        const w = work.current;
+        if (!w.mounted || run !== w.generation) return;
         cancelWork();
         clearInput();
-        setError({ httpStatus: 0, retryAfterSeconds: null, body: { reason: 'LICENSE_NETWORK_ERROR' } });
-        setPollStatus('stopped');
+        patch({ error: { httpStatus: 0, retryAfterSeconds: null, body: { reason: 'LICENSE_NETWORK_ERROR' } },
+            pollStatus: 'stopped' });
     }
 
     async function refresh() {
-        if (busyRef.current || performance.now() < retryAt.current) return;
+        const w = work.current;
+        if (w.busy || performance.now() < w.retryAt) return;
         cancelWork();
-        const run = generation.current;
-        setSnapshot(null);
+        const run = w.generation;
         clearInput();
-        setError(null);
-        setNotice('');
-        setPollStatus('stopped');
+        patch({ snapshot: null, error: null, notice: '', pollStatus: 'stopped' });
         try {
             const result = await request('', run);
             if (!result) return;
             if (result.httpStatus === 200 && typeof result.body.administrator === 'boolean'
                 && typeof result.body.status === 'string') {
-                // Never retain prior ADMIN fields when a session becomes an ordinary Web user.
                 const value = result.body;
-                setSnapshot(value.administrator ? value : {
-                    administrator: false, status: value.status, expires_at: value.expires_at,
+                patch(value.administrator ? { snapshot: value } : {
+                    snapshot: { administrator: false, status: value.status, expires_at: value.expires_at },
+                    receipt: null, importChanges: null, fingerprint: '',
                 });
-                if (!value.administrator) {
-                    setReceipt(null);
-                    setImportChanges(null);
-                    setFingerprint('');
-                }
             } else {
-                setError(result);
+                patch({ error: result });
             }
         } catch (_) { networkFailure(run); }
     }
 
     useEffect(() => {
-        mounted.current = true;
+        const w = work.current;
+        w.mounted = true;
         refresh();
-        const stop = () => {
-            cancelWork();
-            clearInput();
-            setPollStatus('stopped');
-        };
-        const visibility = () => { if (document.hidden) stop(); };
-        const storage = (event: StorageEvent) => {
-            if (event.key === 'username' || event.key === null) clearSession();
-        };
+        const stopAll = () => { cancelWork(); clearInput(); patch({ pollStatus: 'stopped' }); };
+        const visibility = () => { if (document.hidden) stopPollingOnly(); };
+        const storage = (event: StorageEvent) => { if (event.key === 'username' || event.key === null) clearSession(); };
+        const onSession = () => clearSession();
         const channel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(SESSION_CHANNEL);
-        if (channel) channel.onmessage = clearSession;
-        window.addEventListener(SESSION_EVENT, clearSession);
+        if (channel) channel.onmessage = onSession;
+        window.addEventListener(SESSION_EVENT, onSession);
         window.addEventListener('storage', storage);
-        window.addEventListener('offline', stop);
-        window.addEventListener('pagehide', stop);
+        window.addEventListener('offline', stopAll);
+        window.addEventListener('pagehide', stopAll);
         document.addEventListener('visibilitychange', visibility);
         return () => {
-            mounted.current = false;
+            w.mounted = false;
             cancelWork();
-            inputGeneration.current++;
-            if (fileReader.current && fileReader.current.readyState === FileReader.LOADING) fileReader.current.abort();
-            if (fileInput.current) fileInput.current.value = '';
-            if (cooldownTimer.current !== null) window.clearTimeout(cooldownTimer.current);
+            abortFileReader();
+            if (w.cooldownTimer !== null) window.clearTimeout(w.cooldownTimer);
             if (channel) channel.close();
-            window.removeEventListener(SESSION_EVENT, clearSession);
+            window.removeEventListener(SESSION_EVENT, onSession);
             window.removeEventListener('storage', storage);
-            window.removeEventListener('offline', stop);
-            window.removeEventListener('pagehide', stop);
+            window.removeEventListener('offline', stopAll);
+            window.removeEventListener('pagehide', stopAll);
             document.removeEventListener('visibilitychange', visibility);
         };
     }, []);
 
     function inputError(reason: string) {
-        setError({ httpStatus: 0, retryAfterSeconds: null, body: { reason } });
-        setValidation(null);
+        patch({ error: { httpStatus: 0, retryAfterSeconds: null, body: { reason } }, validation: null });
     }
 
     function editInput(value: string) {
-        inputGeneration.current++;
-        setValidation(null);
-        setError(null);
+        work.current.inputGeneration++;
         if (utf8Bytes(value).length > MAX_CERTIFICATE_BYTES) {
-            setInput('');
-            inputError('LICENSE_INPUT_TOO_LARGE');
+            patch({ input: '', validation: null,
+                error: { httpStatus: 0, retryAfterSeconds: null, body: { reason: 'LICENSE_INPUT_TOO_LARGE' } } });
         } else {
-            setInput(value);
+            patch({ input: value, validation: null, error: null });
         }
     }
 
@@ -463,48 +475,44 @@ export default function LicensePage() {
             inputError('LICENSE_INPUT_TOO_LARGE');
             return;
         }
-        const version = inputGeneration.current;
+        const w = work.current;
+        const version = w.inputGeneration;
         const reader = new FileReader();
-        fileReader.current = reader;
+        w.fileReader = reader;
         reader.onload = () => {
-            if (!mounted.current || version !== inputGeneration.current) return;
-            fileReader.current = null;
+            if (!w.mounted || version !== w.inputGeneration) return;
+            w.fileReader = null;
             try {
-                const value = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(reader.result as ArrayBuffer);
-                editInput(value);
+                editInput(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(reader.result as ArrayBuffer));
             } catch (_) { inputError('LICENSE_INVALID_FILE'); }
         };
-        reader.onerror = () => {
-            if (mounted.current && version === inputGeneration.current) inputError('LICENSE_INVALID_FILE');
-        };
+        reader.onerror = () => { if (w.mounted && version === w.inputGeneration) inputError('LICENSE_INVALID_FILE'); };
         reader.readAsArrayBuffer(file);
     }
 
     async function validate() {
-        if (!administrator || busyRef.current || performance.now() < retryAt.current) return;
-        if (!input || utf8Bytes(input).length > MAX_CERTIFICATE_BYTES) {
-            inputError(input ? 'LICENSE_INPUT_TOO_LARGE' : 'LICENSE_INPUT_REQUIRED');
+        const w = work.current;
+        if (!administrator || w.busy || performance.now() < w.retryAt) return;
+        if (!state.input || utf8Bytes(state.input).length > MAX_CERTIFICATE_BYTES) {
+            inputError(state.input ? 'LICENSE_INPUT_TOO_LARGE' : 'LICENSE_INPUT_REQUIRED');
             return;
         }
-        const run = generation.current;
-        const version = inputGeneration.current;
-        setValidation(null);
-        setError(null);
-        const expectedFingerprint = certificateFingerprint(input);
+        const run = w.generation, version = w.inputGeneration;
+        patch({ validation: null, error: null });
+        const expectedFingerprint = certificateFingerprint(state.input);
         try {
-            const result = await request('/validate', run, input);
-            if (!result || version !== inputGeneration.current) return;
+            const result = await request('/validate', run, state.input);
+            if (!result || version !== w.inputGeneration) return;
             if (result.httpStatus === 200 && result.body.reason === 'LICENSE_VALIDATED'
                 && result.body.fingerprint === expectedFingerprint) {
-                setValidation(result);
+                patch({ validation: result });
             } else {
-                setError(result.httpStatus === 200 ? { ...result, body: { reason: 'LICENSE_INVALID_RESPONSE' } } : result);
+                patch({ error: result.httpStatus === 200 ? { ...result, body: { reason: 'LICENSE_INVALID_RESPONSE' } } : result });
             }
         } catch (_) { networkFailure(run); }
     }
 
-    // query: the response answers a receipt query, not the import request itself.
-    function receiptResult(result: LicenseResponse, expectedFingerprint: string,
+    function handleReceipt(result: LicenseResponse, expectedFingerprint: string,
         query = false): 'complete' | 'pending' | 'invalid' {
         const body = result.body;
         const acknowledged = body.submission_status === 'COMMITTED' || body.submission_status === 'APPLIED';
@@ -513,129 +521,116 @@ export default function LicensePage() {
             || (body.submission_status === 'APPLIED' && (result.httpStatus !== 200 || !appliedReceipt(body)))) {
             const invalid = { ...result, body: { reason: 'LICENSE_INVALID_RESPONSE',
                 submission_status: 'UNKNOWN', fingerprint: expectedFingerprint } };
-            setReceipt(invalid);
-            setError(invalid);
-            setPollStatus('stopped');
+            patch({ receipt: invalid, error: invalid, pollStatus: 'stopped' });
             return 'invalid';
         }
         if (query && result.httpStatus >= 400 && body.fingerprint === undefined) {
-            // A failure that names no fingerprint (a follower without a reachable master answers 503 NOT_SUBMITTED)
-            // says nothing about this submission: keep the receipt and tell the operator not to import it again.
-            setError(result);
-            setNotice('receiptUnconfirmed');
+            patch({ error: result, notice: 'receiptUnconfirmed' });
             return 'pending';
         }
-        setReceipt(result);
-        if (appliedReceipt(result.body) && result.httpStatus === 200) {
-            setPollStatus('complete');
-            setNotice('appliedRefresh');
+        if (appliedReceipt(body) && result.httpStatus === 200) {
             clearInput();
-            setError(null);
+            patch({ receipt: result, pollStatus: 'complete', notice: 'appliedRefresh', error: null });
             return 'complete';
         }
-        if (result.httpStatus >= 400) setError(result);
+        patch(result.httpStatus >= 400 ? { receipt: result, error: result } : { receipt: result });
         return 'pending';
     }
 
     function startPolling(id: string, initial: LicenseResponse) {
-        const run = generation.current;
-        const start = performance.now();
+        const w = work.current;
+        const run = w.generation, start = performance.now();
         let index = 0;
-        function stop(status: string) {
-            if (run !== generation.current) return;
+        const stop = (status: string) => {
+            if (run !== w.generation) return;
             cancelWork();
-            setPollStatus(status);
-        }
-        async function poll() {
-            if (run !== generation.current || !mounted.current) return;
+            patch({ pollStatus: status });
+        };
+        const schedule = () => {
+            if (run !== w.generation || document.hidden || !navigator.onLine) { stop('stopped'); return; }
+            const delay = Math.max(POLL_DELAYS[Math.min(index++, POLL_DELAYS.length - 1)], w.retryAt - performance.now());
+            if (performance.now() + delay >= start + POLL_BUDGET) { stop('exhausted'); return; }
+            w.timer = window.setTimeout(poll, delay);
+        };
+        const poll = async () => {
+            if (run !== w.generation || !w.mounted) return;
             if (document.hidden || !navigator.onLine) { stop('stopped'); return; }
             if (performance.now() - start >= POLL_BUDGET) { stop('exhausted'); return; }
             try {
-                const result = await request(`/imports/${id}`, run);
+                const result = await request(`/imports/${id}`, run, undefined, 'poll');
                 if (!result) return;
-                const outcome = receiptResult(result, id, true);
+                const outcome = handleReceipt(result, id, true);
                 if (outcome !== 'pending') { stop(outcome === 'complete' ? 'complete' : 'stopped'); return; }
-                const state = result.body.submission_status;
-                if (state !== 'COMMITTED' && state !== 'UNKNOWN' && result.httpStatus !== 429) {
+                const sub = result.body.submission_status;
+                if (sub !== 'COMMITTED' && sub !== 'UNKNOWN' && result.httpStatus !== 429) {
                     stop('stopped'); return;
                 }
                 schedule();
             } catch (_) { networkFailure(run); }
-        }
-        function schedule() {
-            if (run !== generation.current || document.hidden || !navigator.onLine) { stop('stopped'); return; }
-            const delay = Math.max(POLL_DELAYS[Math.min(index++, POLL_DELAYS.length - 1)], retryAt.current - performance.now());
-            if (performance.now() + delay >= start + POLL_BUDGET) return;
-            timer.current = window.setTimeout(poll, delay);
-        }
+        };
         retainRetryAfter(initial);
-        setPollStatus('waiting');
-        deadlineTimer.current = window.setTimeout(() => stop('exhausted'), POLL_BUDGET);
+        w.pollActive = true;
+        patch({ pollStatus: 'waiting' });
+        w.deadlineTimer = window.setTimeout(() => stop('exhausted'), POLL_BUDGET);
         schedule();
     }
 
     async function importCertificate() {
-        if (!administrator || !validation || busyRef.current || performance.now() < retryAt.current) return;
-        const id = certificateFingerprint(input);
-        if (id !== validation.body.fingerprint) { setValidation(null); return; }
-        const run = generation.current;
-        setError(null);
-        setNotice('');
-        setPollStatus('idle');
-        setFingerprint(id);
-        setImportChanges(null);
-        setReceipt({ httpStatus: 0, retryAfterSeconds: null, body: { fingerprint: id, submission_status: 'UNKNOWN' } });
+        const w = work.current;
+        if (!administrator || !state.validation || w.busy || performance.now() < w.retryAt) return;
+        const id = certificateFingerprint(state.input);
+        if (id !== state.validation.body.fingerprint) { patch({ validation: null }); return; }
+        const run = w.generation;
+        patch({ error: null, notice: '', pollStatus: 'idle', fingerprint: id, importChanges: null,
+            receipt: { httpStatus: 0, retryAfterSeconds: null, body: { fingerprint: id, submission_status: 'UNKNOWN' } } });
         try {
-            const result = await request('/import', run, input);
+            const result = await request('/import', run, state.input);
             if (!result) return;
             clearInput();
-            const outcome = receiptResult(result, id);
-            const acknowledged = result.body.submission_status === 'APPLIED' || result.body.submission_status === 'COMMITTED';
-            if (outcome !== 'invalid' && acknowledged && Array.isArray(result.body.changes)) {
-                setImportChanges(result.body.changes);
+            const outcome = handleReceipt(result, id);
+            const sub = result.body.submission_status;
+            if (outcome !== 'invalid' && (sub === 'APPLIED' || sub === 'COMMITTED') && Array.isArray(result.body.changes)) {
+                patch({ importChanges: result.body.changes });
             }
             if (outcome !== 'pending') return;
-            if (result.body.submission_status === 'COMMITTED' || result.body.submission_status === 'UNKNOWN') {
-                startPolling(id, result);
-            } else {
-                setPollStatus('stopped');
-                setError(result);
-            }
+            if (sub === 'COMMITTED' || sub === 'UNKNOWN') startPolling(id, result);
+            else patch({ pollStatus: 'stopped', error: result });
         } catch (_) { networkFailure(run); }
     }
 
     async function queryReceipt() {
-        if (!administrator || busyRef.current || !isFingerprint(fingerprint) || performance.now() < retryAt.current) return;
+        const w = work.current;
+        if (!administrator || w.busy || !isFingerprint(state.fingerprint) || performance.now() < w.retryAt) return;
         cancelWork();
-        setError(null);
-        setNotice('');
-        // A receipt on screen for this same fingerprint stays until the answer replaces it: a failure that says
-        // nothing about the submission must not take it away. A receipt for another fingerprint is cleared.
-        if (!receipt || receipt.body.fingerprint !== fingerprint) setReceipt(null);
-        setPollStatus('stopped');
-        const run = generation.current;
+        const keep = state.receipt && state.receipt.body.fingerprint === state.fingerprint ? state.receipt : null;
+        patch({ error: null, notice: '', receipt: keep, pollStatus: 'stopped' });
+        const run = w.generation;
         try {
-            const result = await request(`/imports/${fingerprint}`, run);
-            if (result) receiptResult(result, fingerprint, true);
+            const result = await request(`/imports/${state.fingerprint}`, run);
+            if (result) handleReceipt(result, state.fingerprint, true);
         } catch (_) { networkFailure(run); }
     }
 
-    const errorReason = error && typeof error.body.reason === 'string' && /^[A-Z][A-Z0-9_]{1,79}$/.test(error.body.reason)
+    const { snapshot, busy, error, notice, dialog, input, validation, fingerprint, receipt,
+        importChanges, pollStatus, cooldown } = state;
+    const errorReason = error && typeof error.body.reason === 'string' && REASON_PATTERN.test(error.body.reason)
         ? error.body.reason : 'LICENSE_REQUEST_FAILED';
     const disabled = busy || cooldown > 0;
     const errorPanel = error && <div data-testid="license-error" role="alert" className={styles.alert}>
-            <Alert type="error" showIcon message={t(`license.errors.${errorReason}`, { defaultValue: t('license.requestFailed') })}
-                description={<span>{errorReason}{error.httpStatus > 0 ? ` · HTTP ${error.httpStatus}` : ''}
-                    {error.retryAfterSeconds !== null && ` · ${t('license.retryAfter', { seconds: error.retryAfterSeconds })}`}
-                    {error.httpStatus === 401 && <> · <Link to="/login">{t('license.signIn')}</Link></>}</span>} />
-        </div>;
+        <Alert type="error" showIcon message={t(`license.errors.${errorReason}`, { defaultValue: t('license.requestFailed') })}
+            description={<span>{errorReason}{error.httpStatus > 0 ? ` · HTTP ${error.httpStatus}` : ''}
+                {error.retryAfterSeconds !== null && ` · ${t('license.retryAfter', { seconds: error.retryAfterSeconds })}`}
+                {error.httpStatus === 401 && <> · <Link to="/login">{t('license.signIn')}</Link></>}</span>} />
+    </div>;
+    const closeDialog = () => { cancelWork(); clearInput(); patch({ pollStatus: 'stopped' }); };
+
     return <main className={styles.page} data-testid="license-page">
         <div className={styles.heading}>
             <div><h1>{t('license.title')}</h1><p>{t('license.intro')}</p></div>
             <div className={styles.actions}>
                 <Button data-testid="license-refresh" disabled={disabled} onClick={refresh}>{t('license.refresh')}</Button>
                 {administrator && <Button type="primary" data-testid="license-import-open" disabled={disabled || pollStatus === 'waiting'}
-                    onClick={() => { clearInput(); setError(null); setDialog(true); }}>{t('license.import')}</Button>}
+                    onClick={() => { clearInput(); patch({ error: null, dialog: true }); }}>{t('license.import')}</Button>}
             </div>
         </div>
         {notice && <Alert className={styles.alert} type="info" message={t(`license.${notice}`)} />}
@@ -678,27 +673,21 @@ export default function LicensePage() {
             <div className={styles.receiptActions}>
                 <Input id="license-fingerprint" data-testid="license-receipt-fingerprint" value={fingerprint} maxLength={64}
                     autoComplete="off" disabled={busy || pollStatus === 'waiting'}
-                    onChange={event => {
-                        setFingerprint(event.target.value.toLowerCase().replace(/[^0-9a-f]/g, ''));
-                        setReceipt(null);
-                        setImportChanges(null);
-                        setNotice('');
-                        setError(null);
-                        setPollStatus('idle');
-                    }} />
+                    onChange={event => patch({
+                        fingerprint: event.target.value.toLowerCase().replace(/[^0-9a-f]/g, ''),
+                        receipt: null, importChanges: null, notice: '', error: null, pollStatus: 'idle',
+                    })} />
                 <Button data-testid="license-receipt-query" disabled={disabled || !isFingerprint(fingerprint)} onClick={queryReceipt}>
                     {t('license.queryReceipt')}</Button>
             </div>
             {receipt && <ReceiptResult receipt={receipt} />}
             {importChanges && <ChangeList changes={importChanges} testId="license-import-changes" />}
-            {/* Refreshing or closing the dialog also stops checking: with no result on screen there is nothing to say,
-                and a completed check repeats the result above. */}
             <p role="status" data-testid="license-poll-status" data-poll-status={pollStatus}
                 hidden={pollStatus === 'idle' || pollStatus === 'complete' || (pollStatus === 'stopped' && !receipt)}>
                 {t(`license.poll.${pollStatus}`)}</p>
         </section>}
         <Modal visible={dialog && administrator} title={t('license.import')} destroyOnClose maskClosable={false}
-            onCancel={() => { cancelWork(); clearInput(); setPollStatus('stopped'); }} footer={null}>
+            onCancel={closeDialog} footer={null}>
             <div data-testid="license-import-dialog">
                 {errorPanel}
                 <p>{t('license.importHelp')}</p>
@@ -716,7 +705,7 @@ export default function LicensePage() {
                     <p>{t('license.confirmHelp')}</p>
                 </div>}
                 <div className={styles.actions}>
-                    <Button data-testid="license-import-cancel" onClick={() => { cancelWork(); clearInput(); setPollStatus('stopped'); }}>{t('license.cancel')}</Button>
+                    <Button data-testid="license-import-cancel" onClick={closeDialog}>{t('license.cancel')}</Button>
                     <Button data-testid="license-validate" disabled={disabled || !input} onClick={validate}>{t('license.validate')}</Button>
                     <Button type="primary" data-testid="license-confirm-import" disabled={disabled || !validation} onClick={importCertificate}>
                         {t('license.confirm')}</Button>

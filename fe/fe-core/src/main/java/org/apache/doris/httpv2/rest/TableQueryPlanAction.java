@@ -36,6 +36,7 @@ import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
 import org.apache.doris.httpv2.rest.manager.HttpUtils;
 import org.apache.doris.massdb.license.LicenseQueryGuard;
 import org.apache.doris.massdb.license.LicenseSqlException;
+import org.apache.doris.massdb.license.LicenseSqlRedactor;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
@@ -129,7 +130,7 @@ public class TableQueryPlanAction extends RestBaseController {
             }
             JSONObject jsonObject = (JSONObject) JSONValue.parse(postContent);
             if (jsonObject == null) {
-                return ResponseEntityBuilder.badRequest("malformed json: " + postContent);
+                return ResponseEntityBuilder.badRequest("malformed json: " + LicenseSqlRedactor.redact(postContent));
             }
 
             String sql = (String) jsonObject.get("sql");
@@ -137,7 +138,7 @@ public class TableQueryPlanAction extends RestBaseController {
                 return ResponseEntityBuilder.badRequest("POST body must contains [sql] root object");
             }
             LOG.info("receive SQL statement [{}] from external service [ user [{}]] for database [{}] table [{}]",
-                    sql, ConnectContext.get().getCurrentUserIdentity(), dbName, tblName);
+                    LicenseSqlRedactor.redact(sql), ConnectContext.get().getCurrentUserIdentity(), dbName, tblName);
 
             String fullDbName = getFullDbName(dbName);
             // check privilege for select, otherwise return HTTP 401
@@ -208,13 +209,13 @@ public class TableQueryPlanAction extends RestBaseController {
             StatementBase query = stmts.get(0);
             if (!(query instanceof LogicalPlanAdapter)) {
                 throw new DorisHttpException(HttpResponseStatus.BAD_REQUEST,
-                        "Select statement needed, but found [" + sql + " ]");
+                        "Select statement needed, but found [" + LicenseSqlRedactor.redact(sql) + " ]");
             }
             LogicalPlan parsedPlan = ((LogicalPlanAdapter) query).getLogicalPlan();
             // only process select semantic
             if (parsedPlan instanceof Command) {
                 throw new DorisHttpException(HttpResponseStatus.BAD_REQUEST,
-                        "Select statement needed, but found [" + sql + " ]");
+                        "Select statement needed, but found [" + LicenseSqlRedactor.redact(sql) + " ]");
             }
 
             if (!parsedPlan.collectToList(LogicalSubQueryAlias.class::isInstance).isEmpty()) {
@@ -268,14 +269,16 @@ public class TableQueryPlanAction extends RestBaseController {
                     || planTreeNode instanceof LogicalFilter || planTreeNode instanceof LogicalProject
                     || planTreeNode instanceof LogicalResultSink || planTreeNode instanceof LogicalEmptyRelation)) {
                 throw new DorisHttpException(HttpResponseStatus.BAD_REQUEST,
-                        "only support single table filter-prune-scan, but found [ " + sql + "]");
+                        "only support single table filter-prune-scan, but found [ "
+                                + LicenseSqlRedactor.redact(sql) + "]");
             }
             NereidsPlanner planner = new NereidsPlanner(context.getStatementContext());
             try {
                 planner.plan(query, context.getSessionVariable().toThrift());
             } catch (Exception ex) {
                 throw new DorisHttpException(HttpResponseStatus.BAD_REQUEST,
-                        "only support single table filter-prune-scan, but found [ " + sql + "]");
+                        "only support single table filter-prune-scan, but found [ "
+                                + LicenseSqlRedactor.redact(sql) + "]");
             }
             LicenseQueryGuard.check(planner);
 
