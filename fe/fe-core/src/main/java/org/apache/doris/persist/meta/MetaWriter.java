@@ -104,16 +104,21 @@ public class MetaWriter {
                 imageFile.getAbsolutePath(), Env.isCheckpointThread());
         final Reference<Long> checksum = new Reference<>(0L);
         long saveImageStartTime = System.currentTimeMillis();
+        // Decide the license image gate once so MetaHeader and COR1 header stay consistent within one image.
+        Env.LicenseImageGate licenseGate = env.resolveLicenseImageGate();
+        Integer massdbLicenseFormat = licenseGate == Env.LicenseImageGate.HEADER_V1
+                ? MetaJsonHeader.MASSDB_LICENSE_FORMAT_V1 : null;
         // MetaHeader should use output stream in the future.
-        long startPosition = MetaHeader.write(imageFile);
+        long startPosition = MetaHeader.write(imageFile, massdbLicenseFormat);
         List<MetaIndex> metaIndices = Lists.newArrayList();
         FileOutputStream imageFileOut = new FileOutputStream(imageFile, true);
         try (CountingDataOutputStream dos = new CountingDataOutputStream(new BufferedOutputStream(imageFileOut),
                 startPosition)) {
             writer.setDelegate(dos, metaIndices);
             // 1. write header first
-            checksum.setRef(
-                    writer.doWork("header", () -> env.saveHeader(dos, replayedJournalId, checksum.getRef())));
+            checksum.setRef(writer.doWork("header", () -> licenseGate == null
+                    ? env.saveHeader(dos, replayedJournalId, checksum.getRef())
+                    : env.saveHeader(dos, replayedJournalId, checksum.getRef(), licenseGate)));
             // 2. write other modules
             for (MetaPersistMethod m : PersistMetaModules.MODULES_IN_ORDER) {
                 checksum.setRef(writer.doWork(m.name, () -> {

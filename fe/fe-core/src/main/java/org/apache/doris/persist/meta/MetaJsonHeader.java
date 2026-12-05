@@ -14,12 +14,14 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Modified for MassDB SQL. See MODIFICATIONS.md for details.
 
 package org.apache.doris.persist.meta;
 
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.io.Text;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
@@ -28,8 +30,12 @@ import java.io.RandomAccessFile;
 public class MetaJsonHeader {
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
     public static final String IMAGE_VERSION = FeConstants.meta_format.getVersion();
+    public static final int MASSDB_LICENSE_FORMAT_V1 = 1;
     // the version of image format
     public String imageVersion;
+    // Decoupled MassDB license image gate; omitted when absent so legacy and upstream headers stay unchanged.
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public Integer massdbLicenseFormat;
 
     public static MetaJsonHeader read(RandomAccessFile raf) throws IOException {
         String jsonHeader = Text.readString(raf);
@@ -37,9 +43,14 @@ public class MetaJsonHeader {
     }
 
     public static void write(RandomAccessFile raf) throws IOException {
+        write(raf, null);
+    }
+
+    public static void write(RandomAccessFile raf, Integer massdbLicenseFormat) throws IOException {
         MetaJsonHeader metaJsonHeader = new MetaJsonHeader();
         metaJsonHeader.imageVersion = IMAGE_VERSION;
-        String jsonHeader =  MetaJsonHeader.toJson(metaJsonHeader);
+        metaJsonHeader.massdbLicenseFormat = massdbLicenseFormat;
+        String jsonHeader = MetaJsonHeader.toJson(metaJsonHeader);
         Text.writeString(raf, jsonHeader);
     }
 

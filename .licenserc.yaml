@@ -16,6 +16,7 @@ header:
     - "docker-compose/docker-compose.yml"
     - "docker/compilation/Dockerfile.ui"
     - "fe/**/src/*/java/**/massdb/**/*.java"
+    - "fe/be-java-extensions/jdbc-scanner/src/test/java/org/apache/doris/jdbc/MySQLJdbcExecutorTest.java"
     - "fe/fe-core/src/main/java/org/apache/doris/massdb/license/EnvLicenseHost.java"
     - "fe/fe-core/src/main/java/org/apache/doris/massdb/license/LicenseClock.java"
     - "fe/fe-core/src/main/java/org/apache/doris/massdb/license/LicenseClockRepair.java"

@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Modified for MassDB SQL. See MODIFICATIONS.md for details.
 
 namespace cpp doris
 namespace java org.apache.doris.thrift
@@ -432,6 +433,10 @@ struct TQueryOptions {
   // In read path, read from file cache or remote storage when execute query.
   1000: optional bool disable_file_cache = false
   1001: optional i32 file_cache_query_limit_percent = -1
+
+  // MassDB extension: RFC 8259 JSON-escape nested STRING/VARCHAR/CHAR elements inside ARRAY/MAP/STRUCT
+  // when serializing MySQL text output. Uses field id >= 2000 to avoid upstream Doris collisions.
+  2001: optional bool enable_mysql_nested_string_json_escape = false
 }
 
 

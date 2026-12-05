@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Modified for MassDB SQL. See MODIFICATIONS.md for details.
 
 #include "data_type_string_serde.h"
 
@@ -429,7 +430,11 @@ void DataTypeStringSerDeBase<ColumnType>::to_string(const IColumn& column, size_
     const auto& value =
             assert_cast<const ColumnType&, TypeCheckOnRelease::DISABLE>(column).get_data_at(
                     row_num);
-    bw.write(value.data, value.size);
+    if (_nesting_level > 1 && options.escape_nested_string_to_json) {
+        write_with_rfc8259_escaped_char_to_json(value, bw);
+    } else {
+        bw.write(value.data, value.size);
+    }
     if (_nesting_level > 1) {
         bw.write('"');
     }

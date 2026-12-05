@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Modified for MassDB SQL. See MODIFICATIONS.md for details.
 
 #include "vec/sink/vmysql_result_writer.h"
 
@@ -145,6 +146,9 @@ Status VMysqlResultWriter::_write_one_block(RuntimeState* state, Block& block) {
         };
         auto options = DataTypeSerDe::get_default_format_options();
         options.timezone = &state->timezone_obj();
+        options.escape_nested_string_to_json =
+                state->query_options().__isset.enable_mysql_nested_string_json_escape &&
+                state->query_options().enable_mysql_nested_string_json_escape;
 
         const size_t num_cols = _output_vexpr_ctxs.size();
         std::vector<Arguments> arguments;

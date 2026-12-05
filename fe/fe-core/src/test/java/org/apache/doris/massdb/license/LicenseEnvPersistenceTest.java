@@ -23,11 +23,15 @@ import org.apache.doris.persist.OperationType;
 import org.apache.doris.persist.meta.MetaFooter;
 import org.apache.doris.persist.meta.MetaHeader;
 import org.apache.doris.persist.meta.MetaIndex;
+import org.apache.doris.persist.meta.MetaJsonHeader;
+import org.apache.doris.persist.meta.MetaMagicNumber;
 import org.apache.doris.persist.meta.MetaPersistMethod;
 import org.apache.doris.persist.meta.MetaReader;
 import org.apache.doris.persist.meta.MetaWriter;
 import org.apache.doris.persist.meta.PersistMetaModules;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.exc.UnrecognizedPropertyException;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -114,14 +118,103 @@ class LicenseEnvPersistenceTest {
         Assertions.assertEquals(0, uninitialized.getLicenseManager().getAppliedVersion());
     }
 
+    private static final class UpstreamMetaJsonHeader {
+        public String imageVersion;
+    }
+
     @Test
     void missingRequiredModuleCannotBecomeAFreeNewClusterOrLowerTheImageGate() throws Exception {
-        Env recovered = new Env(true);
-        MetaReader.read(image(FeMetaVersion.VERSION_MASSDB_LICENSE_V1, null, false), recovered);
-        recovered.getLicenseManager().onReplayComplete();
-        Assertions.assertEquals(LicenseQueryStatus.LICENSE_NOT_READY,
-                recovered.getLicenseManager().getSnapshot().queryStatus(System.currentTimeMillis() / 1000));
-        Assertions.assertEquals(FeMetaVersion.VERSION_MASSDB_LICENSE_V1, imageVersion(recovered));
+        String previousMode = Config.massdb_license_image_gate_mode;
+        try {
+            Env legacyRecovered = new Env(true);
+            MetaReader.read(image(FeMetaVersion.VERSION_MASSDB_LICENSE_V1, null, false), legacyRecovered);
+            legacyRecovered.getLicenseManager().onReplayComplete();
+            Assertions.assertEquals(LicenseQueryStatus.LICENSE_NOT_READY,
+                    legacyRecovered.getLicenseManager().getSnapshot().queryStatus(System.currentTimeMillis() / 1000));
+            Config.massdb_license_image_gate_mode = "legacy";
+            Assertions.assertEquals(Env.LicenseImageGate.LEGACY_VERSION_141,
+                    legacyRecovered.resolveLicenseImageGate());
+            Assertions.assertEquals(FeMetaVersion.VERSION_MASSDB_LICENSE_V1, imageVersion(legacyRecovered));
+            Config.massdb_license_image_gate_mode = "auto";
+            Assertions.assertEquals(Env.LicenseImageGate.HEADER_V1, legacyRecovered.resolveLicenseImageGate());
+            Assertions.assertEquals(FeConstants.meta_version, imageVersion(legacyRecovered));
+
+            Env headerRecovered = new Env(true);
+            MetaReader.read(image(FeConstants.meta_version, MetaJsonHeader.MASSDB_LICENSE_FORMAT_V1, null, false),
+                    headerRecovered);
+            headerRecovered.getLicenseManager().onReplayComplete();
+            Assertions.assertEquals(LicenseQueryStatus.LICENSE_NOT_READY,
+                    headerRecovered.getLicenseManager().getSnapshot().queryStatus(System.currentTimeMillis() / 1000));
+            Assertions.assertEquals(Env.LicenseImageGate.HEADER_V1, headerRecovered.resolveLicenseImageGate());
+            Assertions.assertEquals(FeConstants.meta_version, imageVersion(headerRecovered));
+        } finally {
+            Config.massdb_license_image_gate_mode = previousMode;
+        }
+    }
+
+    @Test
+    void headerGateDecouplesFromFeMetaVersion141AndRejectsUpstreamJsonHeaderReader() throws Exception {
+        String previousMode = Config.massdb_license_image_gate_mode;
+        try {
+            Config.massdb_license_image_gate_mode = "auto";
+            LicensePersistRecord record = initial();
+            File file = image(FeConstants.meta_version, MetaJsonHeader.MASSDB_LICENSE_FORMAT_V1,
+                    imageModule(record), true);
+
+            MetaHeader header = MetaHeader.read(file);
+            Assertions.assertTrue(header.hasMassdbLicenseFormat());
+            Assertions.assertEquals(MetaJsonHeader.MASSDB_LICENSE_FORMAT_V1,
+                    header.getMetaJsonHeader().massdbLicenseFormat);
+            try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+                raf.seek(MetaMagicNumber.MAGIC_STR.length());
+                String rawJsonHeader = Text.readString(raf);
+                Assertions.assertThrows(UnrecognizedPropertyException.class,
+                        () -> new ObjectMapper().readValue(rawJsonHeader, UpstreamMetaJsonHeader.class));
+                raf.seek(header.getEnd());
+                Assertions.assertEquals(FeConstants.meta_version, raf.readInt());
+            }
+
+            Env recovered = new Env(true);
+            MetaReader.read(file, recovered);
+            Assertions.assertEquals(1, recovered.getLicenseManager().getAppliedVersion());
+            Assertions.assertEquals(Env.LicenseImageGate.HEADER_V1, recovered.resolveLicenseImageGate());
+            Assertions.assertEquals(FeConstants.meta_version, imageVersion(recovered));
+            Assertions.assertArrayEquals(imageModule(record), module(recovered));
+        } finally {
+            Config.massdb_license_image_gate_mode = previousMode;
+        }
+    }
+
+    @Test
+    void unknownLicenseHeaderFormatVersionIsRejected() throws Exception {
+        File file = image(FeConstants.meta_version, MetaJsonHeader.MASSDB_LICENSE_FORMAT_V1 + 1, null, false);
+        Assertions.assertThrows(IOException.class, () -> MetaHeader.read(file));
+        Assertions.assertThrows(IOException.class, () -> MetaReader.read(file, new Env(true)));
+    }
+
+    @Test
+    void legacy141ImageRespectsImageGateModes() throws Exception {
+        String previousMode = Config.massdb_license_image_gate_mode;
+        try {
+            Env recovered = new Env(true);
+            MetaReader.read(image(FeMetaVersion.VERSION_MASSDB_LICENSE_V1, imageModule(initial()), true), recovered);
+            Config.massdb_license_image_gate_mode = "legacy";
+            Assertions.assertEquals(Env.LicenseImageGate.LEGACY_VERSION_141, recovered.resolveLicenseImageGate());
+            Assertions.assertEquals(FeMetaVersion.VERSION_MASSDB_LICENSE_V1, imageVersion(recovered));
+
+            Config.massdb_license_image_gate_mode = "invalid-mode";
+            Assertions.assertEquals(Env.LicenseImageGate.LEGACY_VERSION_141, recovered.resolveLicenseImageGate());
+
+            Config.massdb_license_image_gate_mode = "header";
+            Assertions.assertEquals(Env.LicenseImageGate.HEADER_V1, recovered.resolveLicenseImageGate());
+            Assertions.assertEquals(FeConstants.meta_version, imageVersion(recovered));
+
+            Config.massdb_license_image_gate_mode = "auto";
+            Assertions.assertEquals(Env.LicenseImageGate.HEADER_V1, recovered.resolveLicenseImageGate());
+            Assertions.assertEquals(FeConstants.meta_version, imageVersion(recovered));
+        } finally {
+            Config.massdb_license_image_gate_mode = previousMode;
+        }
     }
 
     @Test
@@ -382,7 +475,16 @@ class LicenseEnvPersistenceTest {
         other.getLicenseManager().replay(second);
         Assertions.assertArrayEquals(imageModule(first), module(historical));
         Assertions.assertArrayEquals(imageModule(second), module(other));
-        Assertions.assertEquals(FeMetaVersion.VERSION_MASSDB_LICENSE_V1, imageVersion(historical));
+        String previousMode = Config.massdb_license_image_gate_mode;
+        try {
+            Config.massdb_license_image_gate_mode = "auto";
+            Assertions.assertEquals(Env.LicenseImageGate.HEADER_V1, historical.resolveLicenseImageGate());
+            Assertions.assertEquals(FeConstants.meta_version, imageVersion(historical));
+            Config.massdb_license_image_gate_mode = "legacy";
+            Assertions.assertEquals(FeMetaVersion.VERSION_MASSDB_LICENSE_V1, imageVersion(historical));
+        } finally {
+            Config.massdb_license_image_gate_mode = previousMode;
+        }
     }
 
     @Test
@@ -519,8 +621,13 @@ class LicenseEnvPersistenceTest {
     }
 
     private File image(int version, byte[] module, boolean indexModule) throws IOException {
+        return image(version, null, module, indexModule);
+    }
+
+    private File image(int version, Integer headerLicenseFormat, byte[] module, boolean indexModule)
+            throws IOException {
         File file = temporary.resolve(UUID.randomUUID() + ".image").toFile();
-        long start = MetaHeader.write(file);
+        long start = MetaHeader.write(file, headerLicenseFormat);
         List<MetaIndex> indices = new ArrayList<>();
         indices.add(new MetaIndex("header", start));
         try (CountingDataOutputStream output = new CountingDataOutputStream(new FileOutputStream(file, true), start)) {

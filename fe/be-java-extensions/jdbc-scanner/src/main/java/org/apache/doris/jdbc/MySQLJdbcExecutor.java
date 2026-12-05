@@ -40,6 +40,7 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.sql.Types;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -47,7 +48,11 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.temporal.ChronoField;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class MySQLJdbcExecutor extends BaseJdbcExecutor {
     private static final Logger LOG = Logger.getLogger(MySQLJdbcExecutor.class);
@@ -57,6 +62,13 @@ public class MySQLJdbcExecutor extends BaseJdbcExecutor {
             .appendPattern("uuuu-MM-dd HH:mm:ss")
             .appendFraction(ChronoField.NANO_OF_SECOND, 0, 6, true)
             .toFormatter();
+    static final String SET_NESTED_STRING_JSON_ESCAPE_SQL =
+            "SET SESSION enable_mysql_nested_string_json_escape = true";
+    private static final int MAX_DATASOURCE_ESCAPE_CACHE_SIZE = 1024;
+    private static final ConcurrentHashMap<String, Boolean> NESTED_STRING_ESCAPE_SUPPORT =
+            new ConcurrentHashMap<>();
+    private static final Map<Connection, Boolean> ESCAPE_CONFIGURED_CONNECTIONS =
+            Collections.synchronizedMap(new WeakHashMap<>());
 
     public MySQLJdbcExecutor(byte[] thriftParams) throws Exception {
         super(thriftParams);
@@ -81,6 +93,9 @@ public class MySQLJdbcExecutor extends BaseJdbcExecutor {
     @Override
     protected void initializeStatement(Connection conn, JdbcDataSourceConfig config, String sql) throws SQLException {
         if (config.getOp() == TJdbcOperation.READ) {
+            if (config.getTableType() == TOdbcTableType.MYSQL) {
+                enableNestedStringJsonEscapeIfSupported(conn, config.createCacheKey());
+            }
             conn.setAutoCommit(false);
             Preconditions.checkArgument(sql != null, "SQL statement cannot be null for READ operation.");
             stmt = conn.prepareStatement(sql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
@@ -90,6 +105,65 @@ public class MySQLJdbcExecutor extends BaseJdbcExecutor {
             LOG.info("Insert SQL: " + sql);
             preparedStatement = conn.prepareStatement(sql);
         }
+    }
+
+    /**
+     * Enables RFC 8259 JSON escaping of nested ARRAY/MAP/STRUCT string elements when reading from a
+     * MassDB/Doris server that supports {@code enable_mysql_nested_string_json_escape}. Degrades
+     * silently and caches non-support for plain MySQL or older Doris servers.
+     */
+    static boolean enableNestedStringJsonEscapeIfSupported(Connection conn, String datasourceKey) {
+        if (conn == null || datasourceKey == null) {
+            return false;
+        }
+        Boolean supported = NESTED_STRING_ESCAPE_SUPPORT.get(datasourceKey);
+        if (Boolean.FALSE.equals(supported)) {
+            return false;
+        }
+        Connection physicalConn = unwrapPhysicalConnection(conn);
+        if (Boolean.TRUE.equals(ESCAPE_CONFIGURED_CONNECTIONS.get(physicalConn))) {
+            return true;
+        }
+        try (Statement sessionStmt = conn.createStatement()) {
+            sessionStmt.execute(SET_NESTED_STRING_JSON_ESCAPE_SQL);
+            cacheEscapeSupport(datasourceKey, Boolean.TRUE);
+            ESCAPE_CONFIGURED_CONNECTIONS.put(physicalConn, Boolean.TRUE);
+            return true;
+        } catch (SQLException e) {
+            cacheEscapeSupport(datasourceKey, Boolean.FALSE);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("Remote MySQL-compatible server does not support "
+                        + "enable_mysql_nested_string_json_escape; using default array text format", e);
+            }
+            return false;
+        }
+    }
+
+    private static Connection unwrapPhysicalConnection(Connection conn) {
+        try {
+            if (conn.isWrapperFor(Connection.class)) {
+                Connection unwrapped = conn.unwrap(Connection.class);
+                if (unwrapped != null) {
+                    return unwrapped;
+                }
+            }
+        } catch (SQLException | RuntimeException ignored) {
+            // Fall back to the proxy connection reference if unwrap is unsupported by the driver/wrapper.
+        }
+        return conn;
+    }
+
+    private static void cacheEscapeSupport(String datasourceKey, Boolean supported) {
+        if (NESTED_STRING_ESCAPE_SUPPORT.size() >= MAX_DATASOURCE_ESCAPE_CACHE_SIZE
+                && !NESTED_STRING_ESCAPE_SUPPORT.containsKey(datasourceKey)) {
+            NESTED_STRING_ESCAPE_SUPPORT.clear();
+        }
+        NESTED_STRING_ESCAPE_SUPPORT.put(datasourceKey, supported);
+    }
+
+    static void clearNestedStringEscapeCacheForTest() {
+        NESTED_STRING_ESCAPE_SUPPORT.clear();
+        ESCAPE_CONFIGURED_CONNECTIONS.clear();
     }
 
     @Override
@@ -239,7 +313,7 @@ public class MySQLJdbcExecutor extends BaseJdbcExecutor {
      * Single-pass streaming decoder for Doris/MassDB array text payloads. Avoids O(depth)
      * re-serialization, per-row TypeToken construction, and intermediate Double rounding.
      */
-    private Object convertArray(Object input, ColumnType columnType) {
+    static Object decodeArrayText(Object input, ColumnType columnType) {
         if (input == null) {
             return null;
         }
@@ -251,7 +325,11 @@ public class MySQLJdbcExecutor extends BaseJdbcExecutor {
         }
     }
 
-    private List<Object> readArray(JsonReader reader, ColumnType elementType) throws IOException {
+    private Object convertArray(Object input, ColumnType columnType) {
+        return decodeArrayText(input, columnType);
+    }
+
+    private static List<Object> readArray(JsonReader reader, ColumnType elementType) throws IOException {
         if (reader.peek() == JsonToken.NULL) {
             reader.nextNull();
             return null;
@@ -265,7 +343,7 @@ public class MySQLJdbcExecutor extends BaseJdbcExecutor {
         return result;
     }
 
-    private Object readArrayElement(JsonReader reader, ColumnType type) throws IOException {
+    private static Object readArrayElement(JsonReader reader, ColumnType type) throws IOException {
         JsonToken token = reader.peek();
         if (token == JsonToken.NULL) {
             reader.nextNull();

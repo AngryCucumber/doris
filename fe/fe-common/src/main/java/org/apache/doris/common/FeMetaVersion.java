@@ -105,8 +105,9 @@ public final class FeMetaVersion {
 
     public static final int VERSION_140 = 140;
 
-    // A conditional image gate, written only once this Env contains FE license facts.
-    // Keep the normal journal version unchanged during the all-FE capability upgrade window.
+    // Legacy conditional image gate kept for reading/writing images during rolling upgrades from earlier
+    // MassDB 4.0.5 FEs. New checkpoints switch to MetaJsonHeader.massdbLicenseFormat once all FEs support it,
+    // leaving upstream FeMetaVersion 141+ free for future Apache Doris upgrades.
     public static final int VERSION_MASSDB_LICENSE_V1 = 141;
 
     // note: when increment meta version, should assign the latest version to VERSION_CURRENT

@@ -707,6 +707,78 @@ class LicenseFeCompatibilityTest {
         }
     }
 
+    @Test
+    void allPeersSupportImageHeaderGateRequiresEveryPeerToAdvertiseHeaderGate() throws Exception {
+        String[] originalPorts = Config.massdb_license_fe_management_ports;
+        List<HttpServer> servers = new ArrayList<>();
+        try {
+            Env singleFe = Mockito.mock(Env.class);
+            Mockito.when(singleFe.getNodeName()).thenReturn("fe-member");
+            Mockito.when(singleFe.getFrontends(null)).thenReturn(Collections.singletonList(member()));
+            Assertions.assertTrue(LicenseFeCompatibility.allPeersSupportImageHeaderGate(singleFe));
+
+            Map<String, Object> localCap = LicenseFeCompatibility.localCapability(singleFe, null);
+            Assertions.assertEquals(LicenseFeCompatibility.IMAGE_HEADER_GATE_VERSION,
+                    localCap.get("image_header_gate"));
+
+            HttpServer upgradedPeer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            upgradedPeer.createContext("/api/license/capability", exchange -> {
+                Map<String, Object> body = capability(null);
+                body.put("fe_node_name", "fe-upgraded");
+                body.put("fe_host", "127.0.0.1");
+                body.put("edit_log_port", 9301);
+                body.put("image_header_gate", 1);
+                byte[] bytes = LicenseCodec.strictMapper(8, 65536, 4096, 128).writeValueAsBytes(body);
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+                exchange.close();
+            });
+            upgradedPeer.start();
+            servers.add(upgradedPeer);
+
+            HttpServer legacyPeer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            legacyPeer.createContext("/api/license/capability", exchange -> {
+                Map<String, Object> body = capability(null);
+                body.put("fe_node_name", "fe-legacy");
+                body.put("fe_host", "127.0.0.1");
+                body.put("edit_log_port", 9302);
+                byte[] bytes = LicenseCodec.strictMapper(8, 65536, 4096, 128).writeValueAsBytes(body);
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+                exchange.close();
+            });
+            legacyPeer.start();
+            servers.add(legacyPeer);
+
+            Frontend upgraded = new Frontend(FrontendNodeType.FOLLOWER, "fe-upgraded", "127.0.0.1", 9301);
+            Frontend legacy = new Frontend(FrontendNodeType.FOLLOWER, "fe-legacy", "127.0.0.1", 9302);
+            Config.massdb_license_fe_management_ports = new String[] {
+                    "127.0.0.1:9301=" + upgradedPeer.getAddress().getPort(),
+                    "127.0.0.1:9302=" + legacyPeer.getAddress().getPort()
+            };
+
+            Env mixedEnv = Mockito.mock(Env.class);
+            Mockito.when(mixedEnv.getNodeName()).thenReturn("fe-member");
+            Mockito.when(mixedEnv.getToken()).thenReturn("cluster-secret-material");
+            Mockito.when(mixedEnv.getFrontends(null)).thenReturn(Arrays.asList(member(), upgraded, legacy));
+            // Mixed cluster still passes activation compatibility (backward-compatible capability payload)
+            // but stays on legacy FeMetaVersion=141 until every FE reports image_header_gate >= 1.
+            Assertions.assertTrue(LicenseFeCompatibility.checkAll(mixedEnv, capability(null)));
+            Assertions.assertFalse(LicenseFeCompatibility.allPeersSupportImageHeaderGate(mixedEnv));
+
+            Env upgradedEnv = Mockito.mock(Env.class);
+            Mockito.when(upgradedEnv.getNodeName()).thenReturn("fe-member");
+            Mockito.when(upgradedEnv.getToken()).thenReturn("cluster-secret-material");
+            Mockito.when(upgradedEnv.getFrontends(null)).thenReturn(Arrays.asList(member(), upgraded));
+            Assertions.assertTrue(LicenseFeCompatibility.allPeersSupportImageHeaderGate(upgradedEnv));
+        } finally {
+            for (HttpServer server : servers) {
+                server.stop(0);
+            }
+            Config.massdb_license_fe_management_ports = originalPorts;
+        }
+    }
+
     private static Frontend member() {
         return new Frontend(FrontendNodeType.FOLLOWER, "fe-member", "127.0.0.2", 9010);
     }

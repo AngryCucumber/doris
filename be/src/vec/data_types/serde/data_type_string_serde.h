@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Modified for MassDB SQL. See MODIFICATIONS.md for details.
 
 #pragma once
 
@@ -138,6 +139,55 @@ public:
             default:
                 bw.write(it);
             }
+        }
+    }
+
+    inline void write_with_rfc8259_escaped_char_to_json(StringRef value, BufferWritable& bw) const {
+        static constexpr char HEX_DIGITS[] = "0123456789abcdef";
+        const char* data = value.data;
+        const size_t size = value.size;
+        size_t chunk_start = 0;
+        for (size_t i = 0; i < size; ++i) {
+            const auto ch = static_cast<unsigned char>(data[i]);
+            if (ch >= 0x20 && ch != '"' && ch != '\\') {
+                continue;
+            }
+            if (i > chunk_start) {
+                bw.write(data + chunk_start, i - chunk_start);
+            }
+            switch (ch) {
+            case '\b':
+                bw.write("\\b", 2);
+                break;
+            case '\f':
+                bw.write("\\f", 2);
+                break;
+            case '\n':
+                bw.write("\\n", 2);
+                break;
+            case '\r':
+                bw.write("\\r", 2);
+                break;
+            case '\t':
+                bw.write("\\t", 2);
+                break;
+            case '\\':
+                bw.write("\\\\", 2);
+                break;
+            case '"':
+                bw.write("\\\"", 2);
+                break;
+            default: {
+                char escaped[6] = {
+                        '\\', 'u', '0', '0', HEX_DIGITS[(ch >> 4) & 0x0F], HEX_DIGITS[ch & 0x0F]};
+                bw.write(escaped, 6);
+                break;
+            }
+            }
+            chunk_start = i + 1;
+        }
+        if (chunk_start < size) {
+            bw.write(data + chunk_start, size - chunk_start);
         }
     }
 

@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Modified for MassDB SQL. See MODIFICATIONS.md for details.
 
 package org.apache.doris.qe;
 
@@ -80,5 +81,18 @@ public class SessionVariablesTest extends TestWithFeService {
         String sql = "insert into test_t1 select /*+ set_var(enable_nereids_dml_with_pipeline=false)*/ * from test_t1 where enable_nereids_dml_with_pipeline=true";
         new NereidsParser().parseSQL(sql);
         Assertions.assertEquals(false, connectContext.getSessionVariable().enableNereidsDmlWithPipeline);
+    }
+
+    @Test
+    public void testEnableMysqlNestedStringJsonEscapeVariable() {
+        SessionVariable sv = new SessionVariable();
+        Assertions.assertFalse(sv.isEnableMysqlNestedStringJsonEscape());
+        Assertions.assertFalse(sv.toThrift().isEnableMysqlNestedStringJsonEscape());
+        Assertions.assertTrue(sv.getForwardVariables()
+                .containsKey(SessionVariable.ENABLE_MYSQL_NESTED_STRING_JSON_ESCAPE));
+
+        sv.setEnableMysqlNestedStringJsonEscape(true);
+        Assertions.assertTrue(sv.isEnableMysqlNestedStringJsonEscape());
+        Assertions.assertTrue(sv.toThrift().isEnableMysqlNestedStringJsonEscape());
     }
 }

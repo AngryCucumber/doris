@@ -142,6 +142,7 @@ import org.apache.doris.load.routineload.RoutineLoadManager;
 import org.apache.doris.load.routineload.RoutineLoadScheduler;
 import org.apache.doris.load.routineload.RoutineLoadTaskScheduler;
 import org.apache.doris.massdb.license.EnvLicenseHost;
+import org.apache.doris.massdb.license.LicenseFeCompatibility;
 import org.apache.doris.massdb.license.LicenseManager;
 import org.apache.doris.master.Checkpoint;
 import org.apache.doris.master.MetaHelper;
@@ -323,6 +324,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
@@ -432,10 +434,18 @@ public class Env {
     private MetaIdGenerator idGenerator = new MetaIdGenerator(NEXT_ID_INIT_VALUE);
 
     private EditLog editLog;
+
+    public enum LicenseImageGate {
+        NONE,
+        LEGACY_VERSION_141,
+        HEADER_V1
+    }
+
     // Owned by this Env; checkpoint must never borrow the serving Env's current license state.
     private final LicenseManager licenseManager;
     private volatile boolean licenseLeadership;
     private boolean licenseImageFormatRequired;
+    private boolean licenseImageHeaderGateLoaded;
     private boolean licenseImageModuleLoaded;
     protected int clusterId;
     protected String token;
@@ -2264,13 +2274,17 @@ public class Env {
     public long loadHeader(DataInputStream dis, MetaHeader metaHeader, long checksum) throws IOException, DdlException {
         switch (metaHeader.getMetaFormat()) {
             case COR1:
-                return loadHeaderCOR1(dis, checksum);
+                return loadHeaderCOR1(dis, metaHeader, checksum);
             default:
                 throw new DdlException("unsupported image format.");
         }
     }
 
     public long loadHeaderCOR1(DataInputStream dis, long checksum) throws IOException {
+        return loadHeaderCOR1(dis, null, checksum);
+    }
+
+    public long loadHeaderCOR1(DataInputStream dis, MetaHeader metaHeader, long checksum) throws IOException {
         int journalVersion = dis.readInt();
         int maximumImageVersion = Math.max(FeMetaVersion.VERSION_CURRENT, FeMetaVersion.VERSION_MASSDB_LICENSE_V1);
         if (journalVersion > maximumImageVersion) {
@@ -2279,7 +2293,11 @@ public class Env {
                     + ". Please upgrade your cluster to the latest version first.");
         }
 
-        licenseImageFormatRequired = journalVersion >= FeMetaVersion.VERSION_MASSDB_LICENSE_V1;
+        boolean headerLicenseGate = metaHeader != null && metaHeader.hasMassdbLicenseFormat();
+        boolean legacyVersionLicenseGate = journalVersion == FeMetaVersion.VERSION_MASSDB_LICENSE_V1
+                && FeMetaVersion.VERSION_CURRENT < FeMetaVersion.VERSION_MASSDB_LICENSE_V1;
+        licenseImageFormatRequired = headerLicenseGate || legacyVersionLicenseGate;
+        licenseImageHeaderGateLoaded = headerLicenseGate;
         long newChecksum = checksum ^ journalVersion;
         MetaContext.get().setMetaVersion(journalVersion);
 
@@ -2300,6 +2318,7 @@ public class Env {
 
     public void beginLicenseImageRecovery() {
         licenseImageModuleLoaded = false;
+        licenseImageHeaderGateLoaded = false;
     }
 
     public void completeLicenseImageRecovery() {
@@ -2655,10 +2674,46 @@ public class Env {
         MetaWriter.write(curFile, this, replayedJournalId);
     }
 
+    /**
+     * Selects how this image gates legacy/upstream readers when FE license facts exist:
+     * {@code HEADER_V1} writes {@code MetaJsonHeader.massdbLicenseFormat=1} and keeps {@code FeConstants.meta_version},
+     * whereas {@code LEGACY_VERSION_141} keeps legacy {@code FeMetaVersion=141} during mixed-version rolling upgrades.
+     */
+    public LicenseImageGate resolveLicenseImageGate() {
+        if (!licenseImageFormatRequired && licenseManager.getAppliedVersion() == 0) {
+            return LicenseImageGate.NONE;
+        }
+        String mode = Config.massdb_license_image_gate_mode == null
+                ? "auto" : Config.massdb_license_image_gate_mode.trim().toLowerCase(Locale.ROOT);
+        if ("header".equals(mode)) {
+            return LicenseImageGate.HEADER_V1;
+        }
+        if ("legacy".equals(mode)) {
+            return LicenseImageGate.LEGACY_VERSION_141;
+        }
+        if (!"auto".equals(mode)) {
+            LOG.warn("Unknown massdb_license_image_gate_mode '{}'; staying on legacy FeMetaVersion=141 gate", mode);
+            return LicenseImageGate.LEGACY_VERSION_141;
+        }
+        if (licenseImageHeaderGateLoaded) {
+            return LicenseImageGate.HEADER_V1;
+        }
+        Env probeEnv = isCheckpointThread() ? getServingEnv() : this;
+        if (LicenseFeCompatibility.allPeersSupportImageHeaderGate(probeEnv)) {
+            return LicenseImageGate.HEADER_V1;
+        }
+        return LicenseImageGate.LEGACY_VERSION_141;
+    }
+
     public long saveHeader(CountingDataOutputStream dos, long replayedJournalId, long checksum) throws IOException {
+        return saveHeader(dos, replayedJournalId, checksum, resolveLicenseImageGate());
+    }
+
+    public long saveHeader(CountingDataOutputStream dos, long replayedJournalId, long checksum,
+            LicenseImageGate licenseGate) throws IOException {
         // Write meta version
         int imageVersion = FeConstants.meta_version;
-        if (licenseImageFormatRequired || licenseManager.getAppliedVersion() > 0) {
+        if (licenseGate == LicenseImageGate.LEGACY_VERSION_141) {
             imageVersion = Math.max(imageVersion, FeMetaVersion.VERSION_MASSDB_LICENSE_V1);
         }
         checksum ^= imageVersion;

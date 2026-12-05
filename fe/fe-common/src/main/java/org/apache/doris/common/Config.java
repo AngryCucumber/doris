@@ -85,6 +85,16 @@ public class Config extends ConfigBase {
                     + "leaves no trace. Takes effect after restart."})
     public static long massdb_license_clock_settling_seconds = 600;
 
+    @ConfField(mutable = true, description = {"授权元数据 image 门禁写入模式：auto（默认，探测全部 FE 均支持 "
+            + "MetaJsonHeader.massdbLicenseFormat 后自动切出 FeMetaVersion=141；混合滚动升级期间自动回退旧 141）、"
+            + "header（强制写入 MetaJsonHeader.massdbLicenseFormat=1，保持上游 meta_version）、"
+            + "legacy（强制写旧 FeMetaVersion=141，供兼容旧版 FE 阶段固定使用）",
+            "License metadata image gate write mode: auto (default; probes peers and switches from legacy "
+                    + "FeMetaVersion=141 to MetaJsonHeader.massdbLicenseFormat=1 once all FEs support it), "
+                    + "header (always emit MetaJsonHeader.massdbLicenseFormat=1 with upstream meta_version), "
+                    + "or legacy (pin legacy FeMetaVersion=141 for mixed-version rolling upgrades)."})
+    public static String massdb_license_image_gate_mode = "auto";
+
     @ConfField(description = {"fe.log 和 fe.audit.log 的最大文件大小。超过这个大小后，日志文件会被切分",
             "The maximum file size of fe.log and fe.audit.log. After exceeding this size, the log file will be split"})
     public static int log_roll_size_mb = 1024; // 1 GB

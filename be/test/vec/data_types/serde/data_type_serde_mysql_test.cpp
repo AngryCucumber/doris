@@ -15,6 +15,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Modified for MassDB SQL. See MODIFICATIONS.md for details.
 
 #include <gen_cpp/Descriptors_types.h>
 #include <gen_cpp/types.pb.h>
@@ -50,6 +51,7 @@
 #include "vec/core/field.h"
 #include "vec/core/types.h"
 #include "vec/data_types/data_type.h"
+#include "vec/data_types/data_type_array.h"
 #include "vec/data_types/data_type_bitmap.h"
 #include "vec/data_types/data_type_date.h"
 #include "vec/data_types/data_type_date_or_datetime_v2.h"
@@ -336,6 +338,88 @@ void serialize_and_deserialize_mysql_test() {
 
 TEST(DataTypeSerDeMysqlTest, ScalaSerDeTest) {
     serialize_and_deserialize_mysql_test();
+}
+
+namespace {
+class JsonEscapeMockRuntimeState final : public doris::MockRuntimeState {
+public:
+    void set_mysql_nested_string_json_escape(bool enable) {
+        _query_options.__set_enable_mysql_nested_string_json_escape(enable);
+    }
+};
+
+std::string decode_mysql_lenenc_string(const std::string& row_bytes) {
+    EXPECT_FALSE(row_bytes.empty());
+    auto first = static_cast<unsigned char>(row_bytes[0]);
+    if (first < 251) {
+        EXPECT_EQ(row_bytes.size(), 1U + first);
+        return row_bytes.substr(1, first);
+    }
+    EXPECT_EQ(first, 0xfc);
+    uint32_t len = static_cast<uint32_t>(static_cast<unsigned char>(row_bytes[1])) |
+                   (static_cast<uint32_t>(static_cast<unsigned char>(row_bytes[2])) << 8);
+    EXPECT_EQ(row_bytes.size(), 3U + len);
+    return row_bytes.substr(3, len);
+}
+} // namespace
+
+TEST(DataTypeSerDeMysqlTest, ArrayStringJsonEscapeOptionTest) {
+    DataTypePtr nullable_str =
+            std::make_shared<DataTypeNullable>(std::make_shared<DataTypeString>());
+    DataTypePtr array_type = std::make_shared<DataTypeArray>(nullable_str);
+
+    Array row_val;
+    row_val.push_back(Field::create_field<TYPE_STRING>(String("a\"b")));
+    row_val.push_back(Field::create_field<TYPE_STRING>(String("c\\d")));
+    row_val.push_back(Field::create_field<TYPE_STRING>(String("e\nf\tg")));
+    row_val.push_back(Field::create_field<TYPE_STRING>(std::string("x\0y\x1f", 4)));
+    row_val.push_back(Field());
+
+    auto run_writer = [&](bool enable_escape) -> std::string {
+        auto col = array_type->create_column();
+        col->insert(Field::create_field<TYPE_ARRAY>(row_val));
+        Block block;
+        block.insert(ColumnWithTypeAndName(col->get_ptr(), array_type, "arr"));
+
+        JsonEscapeMockRuntimeState state;
+        state.set_mysql_nested_string_json_escape(enable_escape);
+        ObjectPool pool;
+        DescriptorTblBuilder builder(&pool);
+        builder.declare_tuple() << array_type;
+        DescriptorTbl* desc_tbl = builder.build();
+        auto* tuple_desc = const_cast<TupleDescriptor*>(desc_tbl->get_tuple_descriptor(0));
+        RowDescriptor row_desc(tuple_desc, false);
+        state.set_desc_tbl(desc_tbl);
+
+        TSlotRef slot_ref;
+        slot_ref.__set_slot_id(0);
+        slot_ref.__set_tuple_id(0);
+        TExprNode node;
+        node.__set_node_type(TExprNodeType::SLOT_REF);
+        node.__set_type(array_type->to_thrift());
+        node.__set_slot_ref(slot_ref);
+        TExpr texpr;
+        texpr.__set_nodes({node});
+        VExprContextSPtr ctx;
+        EXPECT_TRUE(VExpr::create_expr_tree(texpr, ctx).ok());
+        EXPECT_TRUE(ctx->prepare(&state, row_desc).ok());
+
+        VExprContextSPtrs expr_ctxs {ctx};
+        auto serializer = std::make_shared<TestBlockSerializer>(&state);
+        VMysqlResultWriter writer(serializer, expr_ctxs, nullptr, false);
+        EXPECT_TRUE(writer.write(&state, block).ok());
+        auto fetched = serializer->get_block();
+        EXPECT_EQ(1U, fetched->result_batch.rows.size());
+        return decode_mysql_lenenc_string(fetched->result_batch.rows[0]);
+    };
+
+    const std::string unescaped = run_writer(false);
+    const std::string expected_unescaped = std::string("[\"a\"b\", \"c\\d\", \"e\nf\tg\", \"") +
+                                           std::string("x\0y\x1f", 4) + "\", null]";
+    ASSERT_EQ(expected_unescaped, unescaped);
+
+    const std::string escaped = run_writer(true);
+    ASSERT_EQ(R"(["a\"b", "c\\d", "e\nf\tg", "x\u0000y\u001f", null])", escaped);
 }
 
 } // namespace doris::vectorized

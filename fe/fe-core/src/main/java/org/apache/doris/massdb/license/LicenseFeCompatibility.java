@@ -60,9 +60,11 @@ import javax.net.ssl.HttpsURLConnection;
 public final class LicenseFeCompatibility {
     private static final Logger LOG = LogManager.getLogger(LicenseFeCompatibility.class);
     public static final String CLUSTER_TOKEN_HEADER = "X-MassDB-License-Cluster-Token";
+    public static final int IMAGE_HEADER_GATE_VERSION = 1;
     private static final int MAX_CAPABILITY_BYTES = 64 * 1024;
     private static final long PROBE_BUDGET_NANOS = TimeUnit.SECONDS.toNanos(10);
     private static final DiagnosticLimiter DIAGNOSTICS = new DiagnosticLimiter();
+    private static final DiagnosticLimiter HEADER_GATE_DIAGNOSTICS = new DiagnosticLimiter();
     private static final List<Integer> OPCODES = Arrays.asList(6200, 6201, 6202, 6203, 6204, 6205);
     private static final ObjectMapper JSON = LicenseCodec.strictMapper(8, MAX_CAPABILITY_BYTES, 4096, 128);
     private static final JsonNode OPCODES_NODE = JSON.valueToTree(OPCODES);
@@ -184,6 +186,7 @@ public final class LicenseFeCompatibility {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("schema_version", 1);
         result.put("format_version", 1);
+        result.put("image_header_gate", IMAGE_HEADER_GATE_VERSION);
         result.put("module", "massdbLicenseV1");
         result.put("journal_opcodes", OPCODES);
         result.put("fe_node_name", env.getNodeName());
@@ -334,6 +337,92 @@ public final class LicenseFeCompatibility {
 
     public static boolean checkAll(Env env, Map<String, Object> local) {
         return checkAll(env, local, DIAGNOSTICS);
+    }
+
+    /**
+     * Returns true when every remote registered FE and every unregistered BDBJE replication-group member
+     * advertises {@code image_header_gate >= 1}, making it safe for checkpoints to leave legacy
+     * {@code FeMetaVersion = 141} and write {@code MetaJsonHeader.massdbLicenseFormat = 1}.
+     */
+    public static boolean allPeersSupportImageHeaderGate(Env env) {
+        return allPeersSupportImageHeaderGate(env, HEADER_GATE_DIAGNOSTICS);
+    }
+
+    static boolean allPeersSupportImageHeaderGate(Env env, DiagnosticLimiter diagnostics) {
+        if (env == null) {
+            return true;
+        }
+        List<Frontend> frontends = env.getFrontends(null);
+        if (frontends.isEmpty()) {
+            return true;
+        }
+        if (env.getNodeName() == null) {
+            return reject(env, null, "IMAGE_HEADER_GATE_LOCAL_IDENTITY_UNAVAILABLE", "fe_node_name", 0, diagnostics);
+        }
+        List<String> before = frontendIdentities(frontends);
+        Map<String, Integer> ports;
+        try {
+            ports = managementPorts(Config.massdb_license_fe_management_ports);
+        } catch (IOException e) {
+            return reject(env, null, "MANAGEMENT_PORTS_INVALID", "massdb_license_fe_management_ports", 0, diagnostics);
+        }
+        List<Frontend> remote = new ArrayList<>();
+        boolean foundSelf = false;
+        for (Frontend frontend : frontends) {
+            if (frontend.getNodeName().equals(env.getNodeName())) {
+                foundSelf = true;
+            } else {
+                remote.add(frontend);
+            }
+        }
+        if (!foundSelf) {
+            return reject(env, null, "IMAGE_HEADER_GATE_SELF_NOT_REGISTERED", "membership", 0, diagnostics);
+        }
+        List<Frontend> unknownMembers = new ArrayList<>();
+        for (InetSocketAddress member : unregisteredGroupMembers(env, frontends)) {
+            unknownMembers.add(new Frontend(FrontendNodeType.UNKNOWN, "replication-group-member",
+                    member.getHostString(), member.getPort()));
+        }
+        if (remote.isEmpty() && unknownMembers.isEmpty()) {
+            return before.equals(frontendIdentities(env.getFrontends(null)));
+        }
+        long deadline = System.nanoTime() + PROBE_BUDGET_NANOS;
+        for (ProbeOutcome outcome : probePeers(remote, env.getToken(), deadline, ports)) {
+            if (outcome.error != null) {
+                return rejectProbeError(env, outcome.frontend, outcome.error, diagnostics);
+            }
+            String mismatch = moduleMismatchField(outcome.capability, outcome.frontend);
+            if (mismatch != null) {
+                return reject(env, outcome.frontend, "IMAGE_HEADER_GATE_UNSUPPORTED", mismatch, 0, diagnostics);
+            }
+            if (!supportsImageHeaderGate(outcome.capability)) {
+                return reject(env, outcome.frontend, "IMAGE_HEADER_GATE_UNSUPPORTED",
+                        "image_header_gate", 0, diagnostics);
+            }
+        }
+        for (ProbeOutcome outcome : probePeers(unknownMembers, env.getToken(), deadline, ports)) {
+            if (outcome.error != null) {
+                return rejectProbeError(env, outcome.frontend, outcome.error, diagnostics);
+            }
+            String mismatch = moduleMismatchField(outcome.capability, outcome.frontend);
+            if (mismatch != null) {
+                return reject(env, outcome.frontend, "IMAGE_HEADER_GATE_UNSUPPORTED", mismatch, 0, diagnostics);
+            }
+            if (!supportsImageHeaderGate(outcome.capability)) {
+                return reject(env, outcome.frontend, "IMAGE_HEADER_GATE_UNSUPPORTED",
+                        "image_header_gate", 0, diagnostics);
+            }
+        }
+        return before.equals(frontendIdentities(env.getFrontends(null)))
+                || reject(env, null, "MEMBERSHIP_CHANGED", "membership", 0, diagnostics);
+    }
+
+    static boolean supportsImageHeaderGate(JsonNode capability) {
+        if (capability == null || !capability.isObject()) {
+            return false;
+        }
+        JsonNode node = capability.path("image_header_gate");
+        return node.isIntegralNumber() && node.canConvertToInt() && node.asInt() >= IMAGE_HEADER_GATE_VERSION;
     }
 
     static boolean checkAll(Env env, Map<String, Object> local, DiagnosticLimiter diagnostics) {

@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Modified for MassDB SQL. See MODIFICATIONS.md for details.
 
 package org.apache.doris.persist.meta;
 
@@ -68,6 +69,13 @@ public class MetaHeader {
                 // different versions are incompatible
                 throw new IOException(errMsg);
             }
+            if (metaJsonHeader.massdbLicenseFormat != null
+                    && metaJsonHeader.massdbLicenseFormat != MetaJsonHeader.MASSDB_LICENSE_FORMAT_V1) {
+                throw new IOException("Image file " + imageFile.getPath()
+                        + " MassDB license header format version mismatch. Expected version is "
+                        + MetaJsonHeader.MASSDB_LICENSE_FORMAT_V1
+                        + ", actual is " + metaJsonHeader.massdbLicenseFormat);
+            }
 
             long length = raf.getFilePointer() - MetaMagicNumber.MAGIC_STR.length() - HEADER_LENGTH_SIZE;
             FeMetaFormat metaFormat = FeMetaFormat.valueOf(new String(magicNumber.getBytes()));
@@ -77,6 +85,10 @@ public class MetaHeader {
     }
 
     public static long write(File imageFile) throws IOException {
+        return write(imageFile, null);
+    }
+
+    public static long write(File imageFile, Integer massdbLicenseFormat) throws IOException {
         if (imageFile.length() != 0) {
             throw new IOException("Meta header has to be written to an empty file.");
         }
@@ -84,7 +96,7 @@ public class MetaHeader {
         try (RandomAccessFile raf = new RandomAccessFile(imageFile, "rw")) {
             raf.seek(0);
             MetaMagicNumber.write(raf);
-            MetaJsonHeader.write(raf);
+            MetaJsonHeader.write(raf, massdbLicenseFormat);
             raf.getChannel().force(true);
             return raf.getFilePointer();
         }
@@ -117,6 +129,10 @@ public class MetaHeader {
 
     public MetaJsonHeader getMetaJsonHeader() {
         return metaJsonHeader;
+    }
+
+    public boolean hasMassdbLicenseFormat() {
+        return metaJsonHeader != null && metaJsonHeader.massdbLicenseFormat != null;
     }
 
 

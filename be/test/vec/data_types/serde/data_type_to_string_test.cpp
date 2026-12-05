@@ -14,18 +14,27 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Modified for MassDB SQL. See MODIFICATIONS.md for details.
 
 #include <gtest/gtest.h>
+#include <rapidjson/document.h>
 
 #include <memory>
 #include <string>
 
+#include "vec/columns/column_array.h"
 #include "vec/columns/column_const.h"
+#include "vec/columns/column_map.h"
+#include "vec/columns/column_nullable.h"
+#include "vec/columns/column_string.h"
+#include "vec/columns/column_struct.h"
 #include "vec/core/field.h"
 #include "vec/data_types/data_type_array.h"
 #include "vec/data_types/data_type_factory.hpp"
 #include "vec/data_types/data_type_map.h"
+#include "vec/data_types/data_type_nullable.h"
 #include "vec/data_types/data_type_number.h"
+#include "vec/data_types/data_type_string.h"
 #include "vec/data_types/data_type_struct.h"
 
 namespace doris::vectorized {
@@ -113,5 +122,92 @@ TEST(ToStringMethodTest, DataTypeToStringTest) {
         //        std::cout << "expect: " << expect << " to : " << to << std::endl;
         ASSERT_EQ(cases.expect_values[i], to);
     }
+}
+
+TEST(ToStringMethodTest, NestedStringRfc8259JsonEscapingTest) {
+    auto str_type = std::make_shared<DataTypeString>();
+    auto nullable_str = std::make_shared<DataTypeNullable>(str_type);
+    auto arr_str_type = std::make_shared<DataTypeArray>(nullable_str);
+    auto nested_arr_type =
+            std::make_shared<DataTypeArray>(std::make_shared<DataTypeNullable>(arr_str_type));
+    auto map_type = std::make_shared<DataTypeMap>(nullable_str, nullable_str);
+    auto struct_type = std::make_shared<DataTypeStruct>(DataTypes {nullable_str}, Strings {"msg"});
+
+    const std::string with_nul("x\0y\x01\x1f", 5);
+    const std::string tricky = "quote\"slash\\nl\ncr\rtab\tbs\bff\f中文";
+
+    auto serialize = [](const DataTypePtr& type, const Field& value, bool escape_nested) {
+        auto col = type->create_column();
+        col->insert(value);
+        auto out = ColumnString::create();
+        BufferWritable bw(*out);
+        auto opts = DataTypeSerDe::get_default_format_options();
+        opts.escape_nested_string_to_json = escape_nested;
+        type->get_serde()->to_string(*col, 0, bw, opts);
+        bw.commit();
+        return out->get_data_at(0).to_string();
+    };
+
+    // Top-level STRING is never quoted or JSON-escaped even when the nested option is enabled.
+    ASSERT_EQ(tricky, serialize(str_type, Field::create_field<TYPE_STRING>(tricky), false));
+    ASSERT_EQ(tricky, serialize(str_type, Field::create_field<TYPE_STRING>(tricky), true));
+
+    Array arr;
+    arr.push_back(Field::create_field<TYPE_STRING>(tricky));
+    arr.push_back(Field::create_field<TYPE_STRING>(with_nul));
+    arr.push_back(Field::create_field<TYPE_STRING>(String("")));
+    arr.push_back(Field());
+    const Field arr_field = Field::create_field<TYPE_ARRAY>(arr);
+
+    // Default behavior remains unchanged for backwards compatibility.
+    const std::string unescaped_arr = serialize(arr_str_type, arr_field, false);
+    ASSERT_EQ("[\"" + tricky + "\", \"" + with_nul + "\", \"\", null]", unescaped_arr);
+
+    // Enabled: strict RFC 8259 JSON escaping that round-trips cleanly through rapidjson.
+    const std::string escaped_arr = serialize(arr_str_type, arr_field, true);
+    ASSERT_EQ(R"(["quote\"slash\\nl\ncr\rtab\tbs\bff\f中文", "x\u0000y\u0001\u001f", "", null])",
+              escaped_arr);
+    rapidjson::Document doc;
+    doc.Parse(escaped_arr.data(), escaped_arr.size());
+    ASSERT_FALSE(doc.HasParseError()) << escaped_arr;
+    ASSERT_TRUE(doc.IsArray());
+    ASSERT_EQ(4U, doc.Size());
+    ASSERT_EQ(tricky, std::string(doc[0].GetString(), doc[0].GetStringLength()));
+    ASSERT_EQ(with_nul, std::string(doc[1].GetString(), doc[1].GetStringLength()));
+    ASSERT_EQ("", std::string(doc[2].GetString(), doc[2].GetStringLength()));
+    ASSERT_TRUE(doc[3].IsNull());
+
+    // Deeply nested ARRAY<ARRAY<STRING>>
+    Array outer;
+    outer.push_back(arr_field);
+    outer.push_back(Field());
+    const std::string escaped_nested =
+            serialize(nested_arr_type, Field::create_field<TYPE_ARRAY>(outer), true);
+    rapidjson::Document nested_doc;
+    nested_doc.Parse(escaped_nested.data(), escaped_nested.size());
+    ASSERT_FALSE(nested_doc.HasParseError()) << escaped_nested;
+    ASSERT_TRUE(nested_doc.IsArray());
+    ASSERT_EQ(2U, nested_doc.Size());
+    ASSERT_EQ(tricky,
+              std::string(nested_doc[0][0].GetString(), nested_doc[0][0].GetStringLength()));
+    ASSERT_EQ(with_nul,
+              std::string(nested_doc[0][1].GetString(), nested_doc[0][1].GetStringLength()));
+    ASSERT_TRUE(nested_doc[1].IsNull());
+
+    // MAP<STRING, STRING> and STRUCT<msg:STRING> also escape nested strings cleanly.
+    Array map_keys;
+    map_keys.push_back(Field::create_field<TYPE_STRING>(String("k\"1")));
+    Array map_vals;
+    map_vals.push_back(Field::create_field<TYPE_STRING>(String("v\\1\n2")));
+    Map map_val;
+    map_val.push_back(Field::create_field<TYPE_ARRAY>(map_keys));
+    map_val.push_back(Field::create_field<TYPE_ARRAY>(map_vals));
+    ASSERT_EQ(R"({"k\"1":"v\\1\n2"})",
+              serialize(map_type, Field::create_field<TYPE_MAP>(map_val), true));
+
+    Tuple struct_val;
+    struct_val.push_back(Field::create_field<TYPE_STRING>(String("line1\n\"line2\"")));
+    ASSERT_EQ(R"({"msg":"line1\n\"line2\""})",
+              serialize(struct_type, Field::create_field<TYPE_STRUCT>(struct_val), true));
 }
 } // namespace doris::vectorized

@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Modified for MassDB SQL. See MODIFICATIONS.md for details.
 
 #pragma once
 
@@ -214,6 +215,12 @@ public:
          * unscaled value.
          */
         bool ignore_scale = false;
+
+        /**
+         * When true, nested strings inside ARRAY/MAP/STRUCT are RFC 8259 JSON-escaped in to_string().
+         * Disabled by default to preserve existing Doris CAST/SELECT text compatibility.
+         */
+        bool escape_nested_string_to_json = false;
 
         [[nodiscard]] char get_collection_delimiter(
                 int hive_text_complex_type_delimiter_level) const {

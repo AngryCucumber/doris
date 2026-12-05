@@ -4,6 +4,56 @@ MassDB SQL is derived from Apache Doris. Upstream source baseline: `59de8c4c5240
 
 This inventory describes distribution changes, not a claim that all changes are owned by the company. Original Apache and third-party notices remain applicable. It supplements modification notices within editable files; it does not replace those notices.
 
+## Post-4.0.5 Phase 4 Track B: decoupled FeMetaVersion image gate and RFC 8259 nested string JSON escaping (2026-12-05)
+
+Second architectural track of Phase 4 engineering improvements (Track B items 4.1 and 4.3; item 4.2 deferred due to low ROI vs gap-tolerant replay trade-off):
+
+- **Item 4.1 — Two-phase / capability-probed decoupling from `FeMetaVersion = 141`** (`fe/fe-common/src/main/java/org/apache/doris/common/{Config,FeMetaVersion}.java`,
+  `fe/fe-core/src/main/java/org/apache/doris/persist/meta/{MetaJsonHeader,MetaHeader,MetaWriter}.java`,
+  `fe/fe-core/src/main/java/org/apache/doris/catalog/Env.java`,
+  `fe/fe-core/src/main/java/org/apache/doris/massdb/license/LicenseFeCompatibility.java`,
+  `fe/fe-core/src/test/java/org/apache/doris/massdb/license/{LicenseEnvPersistenceTest,LicenseFeCompatibilityTest}.java`,
+  `docs/license-management-p2.md`):
+  - Add optional `@JsonInclude(NON_NULL)` `massdbLicenseFormat` (`1`) to `MetaJsonHeader` so unmodified upstream Doris
+    4.0.5 FEs still reject license-bearing images immediately via strict Jackson deserialization (even with
+    `ignore_unknown_metadata_module = true`), while `COR1` `imageVersion` stays on upstream `FeConstants.meta_version`
+    (`140`) instead of colliding with future Apache Doris 4.1+ `FeMetaVersion = 141`.
+  - Keep read paths 100% compatible with legacy `141` images (only treating `141` as a legacy license gate when
+    `FeMetaVersion.VERSION_CURRENT < 141`), and reject unknown future `massdbLicenseFormat` values.
+  - Advertise `"image_header_gate": 1` in `LicenseFeCompatibility.localCapability()` (backward-compatible with legacy
+    MassDB 4.0.5 FEs) and add `Config.massdb_license_image_gate_mode` (`auto` default, `header`, `legacy`): in `auto`
+    mode, `MetaWriter` resolves the gate once per image and switches to `MetaJsonHeader.massdbLicenseFormat = 1` once
+    all registered FEs and unregistered BDBJE group members advertise `image_header_gate >= 1` (or on single-FE
+    clusters), safely staying on legacy `141` during mixed-version rolling upgrades.
+- **Item 4.3 — Optional RFC 8259 nested string JSON escaping for MySQL/JDBC array reads** (`gensrc/thrift/PaloInternalService.thrift`,
+  `be/src/vec/data_types/serde/{data_type_serde.h,data_type_string_serde.h,data_type_string_serde.cpp}`,
+  `be/src/vec/sink/vmysql_result_writer.cpp`,
+  `be/test/vec/data_types/serde/{data_type_to_string_test.cpp,data_type_serde_mysql_test.cpp}`,
+  `fe/fe-core/src/main/java/org/apache/doris/qe/SessionVariable.java`,
+  `fe/fe-core/src/test/java/org/apache/doris/qe/SessionVariablesTest.java`,
+  `fe/be-java-extensions/jdbc-scanner/src/main/java/org/apache/doris/jdbc/MySQLJdbcExecutor.java`,
+  `fe/be-java-extensions/jdbc-scanner/src/test/java/org/apache/doris/jdbc/MySQLJdbcExecutorTest.java`,
+  `fe/check/checkstyle/checkstyle.xml`):
+  - Add Thrift `TQueryOptions` field `2001: optional bool enable_mysql_nested_string_json_escape = false` and FE
+    session variable `enable_mysql_nested_string_json_escape` (`default = false`, `needForward = true`,
+    `affectQueryResultInExecution = true`) so existing `SELECT` and `CAST(ARRAY<STRING> AS STRING)` behavior is 100%
+    unchanged unless enabled.
+  - Add fast chunk-scanning RFC 8259 escaper `write_with_rfc8259_escaped_char_to_json` (escaping `"`, `\`, `\b`, `\f`,
+    `\n`, `\r`, `\t`, and all remaining control bytes `0x00..0x1F` as `\u00xx`) gated by
+    `FormatOptions::escape_nested_string_to_json` inside `DataTypeStringSerDeBase::to_string()` for `_nesting_level > 1`
+    and wired through `VMysqlResultWriter`.
+  - Automatically negotiate `SET SESSION enable_mysql_nested_string_json_escape = true` in `MySQLJdbcExecutor` on READ
+    for `TOdbcTableType.MYSQL`, caching server support per datasource key and configured state per physical connection
+    (`WeakHashMap`) so plain MySQL / older Doris degrade silently with 0 steady-state overhead.
+- **Validation**:
+  - **FE & JDBC**: `mvn -o checkstyle:check -pl fe-common,fe-core,be-java-extensions/jdbc-scanner` 0 violations;
+    `LicenseEnvPersistenceTest` (26/26), `LicenseFeCompatibilityTest` (27/27), `SessionVariablesTest` (4/4),
+    `EnvTest` (1/1), and `MySQLJdbcExecutorTest` (3/3) — 61/61 passing.
+  - **BE ASAN/LSAN**: `doris_be_test --gtest_filter='ToStringMethodTest.*:DataTypeSerDeMysqlTest.*:DataTypeStringSerDeTest.*'`
+    7/7 passing (0 leaks); `clang-format --dry-run --Werror` clean on all modified C++ files.
+  - **Compliance**: `check-source-headers.py` clean (`0 pending, 4 independent Apache, 102 company commercial, 152 upstream`);
+    `check-license-protocol-parity.py` clean; `test_license_protocol_parity.py` 4/4 passing; `git diff --check` clean.
+
 ## Post-4.0.5 Phase 4 Track A: lock-free tablet report aggregation, protocol parity schema, and FE/BE property tests (2026-12-05)
 
 First architectural track of Phase 4 engineering improvements (zero wire/metadata/API breakage):

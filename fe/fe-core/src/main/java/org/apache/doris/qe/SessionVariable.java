@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Modified for MassDB SQL. See MODIFICATIONS.md for details.
 
 package org.apache.doris.qe;
 
@@ -620,6 +621,9 @@ public class SessionVariable implements Serializable, Writable {
     public static final String RETRY_ORIGIN_SQL_ON_CONVERT_FAIL = "retry_origin_sql_on_convert_fail";
 
     public static final String SERDE_DIALECT = "serde_dialect";
+
+    public static final String ENABLE_MYSQL_NESTED_STRING_JSON_ESCAPE =
+            "enable_mysql_nested_string_json_escape";
 
     public static final String EXPAND_RUNTIME_FILTER_BY_INNER_JION = "expand_runtime_filter_by_inner_join";
 
@@ -2471,6 +2475,15 @@ public class SessionVariable implements Serializable, Writable {
             affectQueryResultInPlan = true, affectQueryResultInExecution = true
     )
     public String serdeDialect = "doris";
+
+    @VariableMgr.VarAttr(name = ENABLE_MYSQL_NESTED_STRING_JSON_ESCAPE, needForward = true,
+            description = {"控制通过 MySQL 协议返回 ARRAY/MAP/STRUCT 嵌套字符串元素时是否按 RFC 8259 做 JSON 转义，"
+                    + "默认关闭以保持既有文本输出兼容；JDBC Catalog 读取 Doris/MassDB 时会自动按会话开启。",
+                    "Controls whether nested STRING/VARCHAR/CHAR elements inside ARRAY/MAP/STRUCT are "
+                            + "RFC 8259 JSON-escaped in MySQL text output. Disabled by default for backwards "
+                            + "compatibility; automatically enabled per session by MySQLJdbcExecutor when supported."},
+            affectQueryResultInExecution = true)
+    public boolean enableMysqlNestedStringJsonEscape = false;
 
     @VariableMgr.VarAttr(name = ENABLE_UNIQUE_KEY_PARTIAL_UPDATE, needForward = true)
     public boolean enableUniqueKeyPartialUpdate = false;
@@ -5076,6 +5089,7 @@ public class SessionVariable implements Serializable, Writable {
         tResult.setEnableShortCircuitQueryAccessColumnStore(enableShortCircuitQueryAcessColumnStore);
         tResult.setReadCsvEmptyLineAsNull(readCsvEmptyLineAsNull);
         tResult.setSerdeDialect(getSerdeDialect());
+        tResult.setEnableMysqlNestedStringJsonEscape(enableMysqlNestedStringJsonEscape);
 
         tResult.setEnableMatchWithoutInvertedIndex(enableMatchWithoutInvertedIndex);
         tResult.setEnableFallbackOnMissingInvertedIndex(enableFallbackOnMissingInvertedIndex);
@@ -5821,6 +5835,14 @@ public class SessionVariable implements Serializable, Writable {
             default:
                 throw new IllegalArgumentException("Unknown serde dialect: " + serdeDialect);
         }
+    }
+
+    public boolean isEnableMysqlNestedStringJsonEscape() {
+        return enableMysqlNestedStringJsonEscape;
+    }
+
+    public void setEnableMysqlNestedStringJsonEscape(boolean enableMysqlNestedStringJsonEscape) {
+        this.enableMysqlNestedStringJsonEscape = enableMysqlNestedStringJsonEscape;
     }
 
     public boolean isEnableCooldownReplicaAffinity() {
