@@ -331,6 +331,36 @@ class ClusterHarnessConfigTest(unittest.TestCase):
         self.assertEqual(len(ports), 10)
         self.assertEqual(len(set(ports)), 10)
 
+    def test_fe_jar_override_stages_symlink_lib_dir(self) -> None:
+        from cluster_harness import ClusterHarness
+
+        with tempfile.TemporaryDirectory() as td:
+            dist = Path(td) / "dist"
+            (dist / "fe" / "bin").mkdir(parents=True)
+            (dist / "fe" / "conf").mkdir(parents=True)
+            (dist / "fe" / "lib").mkdir(parents=True)
+            (dist / "fe" / "lib" / "doris-fe.jar").write_bytes(b"prod-jar")
+            (dist / "fe" / "lib" / "dep.jar").write_bytes(b"dep-jar")
+            override = Path(td) / "ephem.jar"
+            override.write_bytes(b"ephem-jar")
+
+            run_dir = Path(td) / "run"
+            harness = ClusterHarness(
+                output_dir=dist,
+                run_dir=run_dir,
+                fe_count=1,
+                be_count=0,
+                base_port=29600,
+                fe_jar_override=override,
+            )
+            harness.stage_nodes()
+            staged_lib = run_dir / "fe1" / "lib"
+            self.assertTrue(staged_lib.is_dir())
+            self.assertFalse(staged_lib.is_symlink())
+            self.assertEqual((staged_lib / "doris-fe.jar").resolve(), override.resolve())
+            self.assertEqual((staged_lib / "dep.jar").resolve(), (dist / "fe" / "lib" / "dep.jar").resolve())
+            self.assertEqual((dist / "fe" / "lib" / "doris-fe.jar").read_bytes(), b"prod-jar")
+
 
 if __name__ == "__main__":
     unittest.main()

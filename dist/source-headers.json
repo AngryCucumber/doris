@@ -110,6 +110,7 @@
     "tools/backtest/BoundaryScaleProbe.java",
     "tools/backtest/boundary_suite.py",
     "tools/backtest/cluster_harness.py",
+    "tools/backtest/ephemeral_trust.py",
     "tools/backtest/memory_monitor.py",
     "tools/backtest/run_backtest.py",
     "tools/backtest/test_backtest_suite.py",

@@ -36,19 +36,23 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from cluster_harness import (  # noqa: E402
     ClusterHarness,
+    FeNodeConfig,
     allocate_free_ports,
     build_clean_subprocess_env,
     detect_java_home,
     find_processes_matching,
     http_request,
     mysql_query,
+    raise_nofile_limit,
     sha256_file,
 )
+from ephemeral_trust import EphemeralTrustBundle  # noqa: E402
 from memory_monitor import (  # noqa: E402
     MemoryMonitor,
     check_dmesg_oom,
     diff_class_histograms,
     evaluate_memory_slos,
+    parse_gc_log,
 )
 
 OPENSSL_BIN = "/usr/bin/openssl"
@@ -119,8 +123,13 @@ def _http_no_redirect(url: str, method: str = "GET", timeout: float = 10.0) -> T
         )
 
 
-def _generate_ephemeral_https_keystore(cert_dir: Path, java_home: str, password: str) -> Tuple[Path, Path]:
-    """Generate ephemeral CA + IP:127.0.0.1 leaf certificate and JKS keystore via OpenSSL 3 + keytool."""
+def _generate_ephemeral_https_keystore(
+    cert_dir: Path,
+    java_home: str,
+    password: str,
+    extra_san_ips: Optional[List[str]] = None,
+) -> Tuple[Path, Path]:
+    """Generate ephemeral CA + SAN leaf certificate and JKS keystore via OpenSSL 3 + keytool."""
     cert_dir.mkdir(parents=True, exist_ok=True)
     ca_key = cert_dir / "ca.key"
     ca_crt = cert_dir / "ca.crt"
@@ -131,9 +140,14 @@ def _generate_ephemeral_https_keystore(cert_dir: Path, java_home: str, password:
     p12 = cert_dir / "fe.p12"
     jks = cert_dir / "fe.jks"
 
+    san_items = ["IP:127.0.0.1", "DNS:localhost"]
+    for ip in extra_san_ips or []:
+        tok = f"IP:{ip}"
+        if tok not in san_items:
+            san_items.append(tok)
     ext_cfg.write_text(
         "[req]\ndistinguished_name=dn\n[dn]\n"
-        "[v3_ext]\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n"
+        f"[v3_ext]\nsubjectAltName={','.join(san_items)}\n"
         "keyUsage=digitalSignature,keyEncipherment\n"
         "extendedKeyUsage=serverAuth,clientAuth\n",
         encoding="utf-8",
@@ -519,6 +533,9 @@ def run_live_fe_boundaries_and_m04(
         deadline = time.monotonic() + 90.0
         ready = False
         while time.monotonic() < deadline:
+            if fe_b.pid is not None and not Path(f"/proc/{fe_b.pid}").exists():
+                tail = harness_b._tail_file(fe_b.log_dir / "fe.warn.log", 30)
+                raise RuntimeError(f"HTTPS FE {fe_b.node_id} exited prematurely:\n{tail}")
             try:
                 st, _, body = _https_request(
                     f"https://127.0.0.1:{https_port}/api/bootstrap", cafile=ca_crt, timeout=3.0
@@ -1632,6 +1649,584 @@ def run_be_asan_jvm_junit_and_ui(repo_root: Path, output_dir: Path, run_dir: Pat
     return out
 
 
+def run_live_ephemeral_3fe_1be_cluster(
+    repo_root: Path, output_dir: Path, run_dir: Path, gc_mode: str = "zgc"
+) -> Dict[str, Any]:
+    """Run live 3-FE (HTTPS + ZGC) + 1-BE licensed cluster checks using run-local ephemeral Ed25519 keys.
+
+    Never modifies repository sources or output/fe/lib/doris-fe.jar; builds a run-local
+    LicenseTrustStore variant under run_dir/live-ephemeral-3fe-1be and removes all
+    ephemeral private keys on teardown.
+    """
+    repo_root = repo_root.resolve()
+    output_dir = output_dir.resolve()
+    run_dir = run_dir.resolve()
+    java_home = detect_java_home()
+    monitor = MemoryMonitor(java_home)
+    stage_d_dir = run_dir / "live-ephemeral-3fe-1be"
+    stage_d_dir.mkdir(parents=True, exist_ok=True)
+    prod_fe_jar = output_dir / "fe" / "lib" / "doris-fe.jar"
+    prod_jar_sha_before = sha256_file(prod_fe_jar)
+    dmesg_before = check_dmesg_oom()
+
+    out: Dict[str, Any] = {}
+    ephem = EphemeralTrustBundle(
+        repo_root=repo_root,
+        output_dir=output_dir,
+        work_dir=stage_d_dir / "ephemeral-trust",
+        java_home=java_home,
+        openssl_bin=OPENSSL_BIN,
+    )
+    ephem_jar = ephem.build()
+
+    cert_dir = stage_d_dir / "https-certs"
+    ks_pass = "massdbephemstep2"
+    shared_https_port = 28650
+
+    harness = ClusterHarness(
+        output_dir=output_dir,
+        run_dir=stage_d_dir / "cluster",
+        fe_count=3,
+        be_count=1,
+        gc_mode=gc_mode,
+        fe_heap_mb=1024,
+        be_mem_limit="2G",
+        be_jvm_heap_mb=512,
+        base_port=28600,
+        fe_jar_override=ephem_jar,
+        use_netns=True,
+        netns_subnet_octet=99,
+    )
+    jks_path, ca_crt = _generate_ephemeral_https_keystore(
+        cert_dir,
+        java_home,
+        ks_pass,
+        extra_san_ips=[fe.host for fe in harness.fe_nodes],
+    )
+    mgmt_map = ",".join(
+        f"{fe.host}:{fe.edit_log_port}={shared_https_port}"
+        for fe in harness.fe_nodes
+    )
+    fe_https: Dict[str, int] = {}
+    for fe in harness.fe_nodes:
+        fe_https[fe.node_id] = shared_https_port
+        fe.extra_conf.update({
+            "enable_https": "true",
+            "https_port": str(shared_https_port),
+            "key_store_path": str(jks_path),
+            "key_store_password": ks_pass,
+            "key_store_type": "JKS",
+            "key_store_alias": "massdb_test",
+            "massdb_license_fe_management_ports": mgmt_map,
+        })
+
+    def _start_https_fe(fe: FeNodeConfig, use_helper: bool, timeout: float = 90.0) -> int:
+        cmd = ["bash", str(fe.home_dir / "bin" / "start_fe.sh"), "--daemon"]
+        if use_helper and fe.helper_addr:
+            cmd.extend(["--helper", fe.helper_addr])
+        if fe.netns:
+            cmd = ["/usr/sbin/ip", "netns", "exec", fe.netns, *cmd]
+        proc = subprocess.run(
+            cmd,
+            cwd=str(fe.home_dir),
+            env=build_clean_subprocess_env(java_home),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            preexec_fn=raise_nofile_limit,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"Failed to start HTTPS {fe.node_id}: {proc.stderr or proc.stdout}")
+        fe.pid = harness._read_pid_with_retry(fe.pid_file, timeout=15.0)
+        hp = fe_https[fe.node_id]
+        deadline = time.monotonic() + timeout
+        last_err = "starting"
+        while time.monotonic() < deadline:
+            if fe.pid is not None and not Path(f"/proc/{fe.pid}").exists():
+                tail = harness._tail_file(fe.log_dir / "fe.warn.log", 30)
+                raise RuntimeError(f"HTTPS FE {fe.node_id} exited prematurely:\n{tail}")
+            try:
+                st, _, body = _https_request(
+                    f"https://{fe.host}:{hp}/api/bootstrap", cafile=ca_crt, timeout=3.0
+                )
+                if st == 200 and '"success"' in body:
+                    mysql_query(fe.host, fe.query_port, "SHOW FRONTENDS", timeout=5.0)
+                    return fe.pid
+                last_err = f"bootstrap={st}"
+            except Exception as exc:  # noqa: BLE001
+                last_err = str(exc)
+            time.sleep(1.0)
+        raise TimeoutError(f"HTTPS FE {fe.node_id} not ready within {timeout}s ({last_err})")
+
+    def _get_lic(fe: FeNodeConfig) -> Dict[str, Any]:
+        hp = fe_https[fe.node_id]
+        code, _, body = _https_request(
+            f"https://{fe.host}:{hp}/api/license",
+            cafile=ca_crt,
+            basic_auth=("root", ""),
+            timeout=10.0,
+        )
+        if code != 200:
+            raise RuntimeError(f"GET /api/license on {fe.node_id} returned {code}: {body[:200]}")
+        return json.loads(body)
+
+    def _wait_lic(fe: FeNodeConfig, predicate: Any, timeout: float = 40.0) -> Dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        last: Dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            if fe.pid is not None and not Path(f"/proc/{fe.pid}").exists():
+                tail = harness._tail_file(fe.log_dir / "fe.warn.log", 30)
+                raise RuntimeError(f"HTTPS FE {fe.node_id} exited prematurely:\n{tail}")
+            try:
+                last = _get_lic(fe)
+                if predicate(last):
+                    return last
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.5)
+        raise TimeoutError(f"{fe.node_id} license predicate timed out; last={json.dumps(last)[:300]}")
+
+    def _https_import(fe: FeNodeConfig, cert_jws: str) -> Tuple[int, Dict[str, Any]]:
+        hp = fe_https[fe.node_id]
+        code, _, body = _https_request(
+            f"https://{fe.host}:{hp}/api/license/import",
+            cafile=ca_crt,
+            method="POST",
+            body=json.dumps({"certificate": cert_jws}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-MassDB-License-CSRF": "1"},
+            basic_auth=("root", ""),
+            timeout=20.0,
+        )
+        try:
+            parsed = json.loads(body) if body else {}
+        except json.JSONDecodeError:
+            parsed = {"raw": body[:300]}
+        return code, parsed
+
+    def _find_master(timeout: float = 30.0) -> FeNodeConfig:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for fe in harness.fe_nodes:
+                if fe.pid is None:
+                    continue
+                try:
+                    res = mysql_query(fe.host, fe.query_port, "SHOW FRONTENDS", timeout=5.0)
+                    cols = {c: i for i, c in enumerate(res.columns)}
+                    h_i = cols.get("Host")
+                    ep_i = cols.get("EditLogPort")
+                    m_i = cols.get("IsMaster")
+                    a_i = cols.get("Alive")
+                    if h_i is not None and ep_i is not None and m_i is not None:
+                        for row in res.rows:
+                            if (
+                                row[m_i].lower() == "true"
+                                and (a_i is None or row[a_i].lower() == "true")
+                            ):
+                                m_host = row[h_i]
+                                m_port = int(row[ep_i])
+                                for cand in harness.fe_nodes:
+                                    if cand.host == m_host and cand.edit_log_port == m_port:
+                                        return cand
+                except Exception:  # noqa: BLE001
+                    pass
+            time.sleep(0.8)
+        raise TimeoutError("Could not locate an alive Master FE")
+
+    try:
+        harness.stage_nodes()
+        fe1, fe2, fe3 = harness.fe_nodes
+        be1 = harness.be_nodes[0]
+
+        # --- D1: Live 3-FE (HTTPS + ZGC) + 1-BE licensed bootstrap ---
+        _start_https_fe(fe1, use_helper=False)
+        st0 = _get_lic(fe1)
+        deployment_id = st0["deployment_id"]
+        builtin_trust_sha = st0["trust_sha256"]
+        assert builtin_trust_sha != PINNED_BUILTIN_TRUST_SHA256
+
+        one_year = int(time.time()) + 86400 * 365
+        cert_seq1, _ = ephem.sign_license(
+            deployment_id=deployment_id, sequence=1, max_fe_nodes=3, max_be_nodes=1, expires_at=one_year, key_name="K1"
+        )
+        imp1_code, _ = _https_import(fe1, cert_seq1)
+        assert imp1_code in (200, 202), f"seq1 import failed: {imp1_code}"
+        _wait_lic(fe1, lambda s: s.get("status") == "VALID" and s.get("highest_sequence") == 1)
+
+        # Add & join FE2, FE3 as real BDBJE Followers
+        for follower in (fe2, fe3):
+            mysql_query(
+                fe1.host, fe1.query_port,
+                f'ALTER SYSTEM ADD FOLLOWER "{follower.host}:{follower.edit_log_port}"',
+                timeout=15.0,
+            )
+            _start_https_fe(follower, use_helper=True)
+
+        for fe in (fe1, fe2, fe3):
+            _wait_lic(
+                fe,
+                lambda s: (
+                    s.get("status") == "VALID"
+                    and s.get("highest_sequence") == 1
+                    and s.get("registered_fe_nodes") == 3
+                    and s.get("trust_sha256") == builtin_trust_sha
+                ),
+            )
+
+        # Start & register real BE1
+        harness.start_be(be1)
+        harness.register_and_wait_be(fe1, be1)
+        _wait_lic(fe1, lambda s: s.get("registered_be_nodes") == 1)
+
+        out["D1_live_3fe_1be_bootstrap"] = {
+            "passed": True,
+            "deployment_id": deployment_id,
+            "ephemeral_builtin_trust_sha256": builtin_trust_sha,
+            "fe_nodes_valid": 3,
+            "be_nodes_alive": 1,
+        }
+
+        # --- D2: Live Multi-FE HTTPS Forwarding (B19) + Receipt Polling & Idempotency (B09) ---
+        cert_seq2, _ = ephem.sign_license(
+            deployment_id=deployment_id, sequence=2, max_fe_nodes=3, max_be_nodes=1, expires_at=one_year, key_name="K1"
+        )
+        fwd_code, fwd_body = _https_import(fe2, cert_seq2)
+        receipt_fp = fwd_body.get("fingerprint") or (fwd_body.get("receipt") or {}).get("fingerprint")
+        receipt_applied = False
+        if receipt_fp:
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline:
+                rc_code, _, rc_raw = _https_request(
+                    f"https://{fe2.host}:{fe_https[fe2.node_id]}/api/license/imports/{receipt_fp}",
+                    cafile=ca_crt,
+                    basic_auth=("root", ""),
+                    timeout=10.0,
+                )
+                if rc_code == 200:
+                    rc_obj = json.loads(rc_raw)
+                    rc_status = (
+                        rc_obj.get("submission_status")
+                        or rc_obj.get("status")
+                        or (rc_obj.get("receipt") or {}).get("submission_status")
+                    )
+                    if rc_status == "APPLIED":
+                        receipt_applied = True
+                        break
+                time.sleep(0.5)
+
+        for fe in (fe1, fe2, fe3):
+            _wait_lic(fe, lambda s: s.get("status") == "VALID" and s.get("highest_sequence") == 2)
+
+        # Idempotent replay on Follower FE3
+        replay_code, _ = _https_import(fe3, cert_seq2)
+        st_after_replay = _get_lic(fe1)
+        d2_ok = (
+            fwd_code in (200, 202)
+            and bool(receipt_fp)
+            and receipt_applied
+            and replay_code in (200, 202)
+            and st_after_replay.get("highest_sequence") == 2
+        )
+        out["D2_live_https_forwarding_and_receipt"] = {
+            "passed": d2_ok,
+            "follower_fe2_import_http": fwd_code,
+            "receipt_fingerprint": receipt_fp,
+            "receipt_polled_applied": receipt_applied,
+            "follower_fe3_idempotent_replay_http": replay_code,
+            "converged_sequence": st_after_replay.get("highest_sequence"),
+        }
+
+        # --- D3: Live 20-Thread Concurrent BE & FE Limit Enforcement at Exact Capacity (B11) ---
+        def _race_cap(idx: int) -> bool:
+            stmt = (
+                f'ALTER SYSTEM ADD BACKEND "127.0.0.1:{29300 + idx}"'
+                if idx % 2 == 0
+                else f'ALTER SYSTEM ADD FOLLOWER "127.0.0.1:{29400 + idx}"'
+            )
+            try:
+                mysql_query(fe1.host, fe1.query_port, stmt, timeout=15.0)
+                return False
+            except RuntimeError as exc:
+                msg = str(exc)
+                return "6202" in msg and (
+                    "LICENSE_BE_LIMIT_EXCEEDED" in msg or "LICENSE_FE_LIMIT_EXCEEDED" in msg
+                )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=20) as pool:
+            cap_results = list(pool.map(_race_cap, range(20)))
+        cap_rejected = sum(1 for x in cap_results if x)
+        out["D3_live_20t_capacity_limit_3fe_1be"] = {
+            "passed": cap_rejected == 20,
+            "threads": 20,
+            "rejected_6202_count": cap_rejected,
+        }
+
+        # --- D4: Live Licensed FE+BE OLAP Data Plane (B04/B05 RFC8259 + B08 SEARCH 3VL) ---
+        mysql_query(fe1.host, fe1.query_port, "CREATE DATABASE IF NOT EXISTS live_step2_db", timeout=15.0)
+        mysql_query(
+            fe1.host, fe1.query_port,
+            """
+            CREATE TABLE live_step2_db.t_boundary (
+                id INT NOT NULL,
+                title VARCHAR(128) NULL,
+                content STRING NULL,
+                arr ARRAY<STRING> NULL,
+                nested_arr ARRAY<ARRAY<STRING>> NULL,
+                INDEX idx_title (title) USING INVERTED PROPERTIES("parser" = "english"),
+                INDEX idx_content (content) USING INVERTED PROPERTIES("parser" = "english")
+            ) ENGINE=OLAP
+            DUPLICATE KEY(id)
+            DISTRIBUTED BY HASH(id) BUCKETS 1
+            PROPERTIES ("replication_num" = "1")
+            """,
+            timeout=30.0,
+        )
+        mysql_query(
+            fe1.host, fe1.query_port,
+            """
+            INSERT INTO live_step2_db.t_boundary VALUES
+              (1, 'alpha philosophy', 'disney hotstar',
+               ['hello "world"', 'slash\\\\path', 'line1\\nline2\\ttab'],
+               [['a"b', 'c\\\\d'], ['e\\nf']]),
+              (2, NULL, 'disney hotstar', ['row2'], [['x']]),
+              (3, 'other', NULL, ['row3'], [['y']]),
+              (4, NULL, NULL, NULL, NULL)
+            """,
+            timeout=30.0,
+        )
+        esc_res = mysql_query(
+            fe1.host, fe1.query_port,
+            "SET enable_mysql_nested_string_json_escape = true; "
+            "SELECT arr, nested_arr FROM live_step2_db.t_boundary WHERE id = 1;",
+            timeout=20.0,
+        )
+        rfc8259_ok = False
+        if esc_res.rows and len(esc_res.rows[0]) == 2:
+            parsed_arr = json.loads(esc_res.rows[0][0])
+            parsed_nested = json.loads(esc_res.rows[0][1])
+            rfc8259_ok = (
+                parsed_arr == ['hello "world"', 'slash\\path', 'line1\nline2\ttab']
+                and parsed_nested == [['a"b', 'c\\d'], ['e\nf']]
+            )
+        search_res = mysql_query(
+            fe1.host, fe1.query_port,
+            "SELECT id FROM live_step2_db.t_boundary "
+            "WHERE SEARCH('title:ALL(alpha) OR content:ALL(disney)') ORDER BY id;",
+            timeout=20.0,
+        )
+        search_ids = [int(r[0]) for r in search_res.rows]
+        out["D4_live_fe_be_olap_rfc8259_and_search_3vl"] = {
+            "passed": rfc8259_ok and search_ids == [1, 2],
+            "rfc8259_nested_json_roundtrip_ok": rfc8259_ok,
+            "search_3vl_matched_ids": search_ids,
+        }
+
+        # --- D5: Live Real License Expiration (ERROR 6200) & Renewal Recovery (B10) ---
+        short_exp = int(time.time()) + 10
+        cert_seq3, _ = ephem.sign_license(
+            deployment_id=deployment_id, sequence=3, max_fe_nodes=3, max_be_nodes=1, expires_at=short_exp, key_name="K1"
+        )
+        imp3_code, _ = _https_import(fe1, cert_seq3)
+        assert imp3_code in (200, 202), f"seq3 import failed: {imp3_code}"
+        _wait_lic(fe1, lambda s: s.get("highest_sequence") == 3)
+        # Wait for real wall clock to cross expires_at
+        _wait_lic(fe1, lambda s: s.get("status") == "EXPIRED", timeout=30.0)
+
+        expired_blocked_6200 = False
+        try:
+            mysql_query(fe1.host, fe1.query_port, "SELECT count(*) FROM live_step2_db.t_boundary", timeout=10.0)
+        except RuntimeError as exc:
+            msg = str(exc)
+            expired_blocked_6200 = "6200" in msg and "LICENSE_EXPIRED" in msg
+        show_lic_while_expired = len(mysql_query(fe1.host, fe1.query_port, "SHOW LICENSE", timeout=10.0).rows) >= 1
+
+        # Renew via Follower FE2 HTTPS -> immediate recovery across all 3 FEs
+        cert_seq4, _ = ephem.sign_license(
+            deployment_id=deployment_id, sequence=4, max_fe_nodes=3, max_be_nodes=1, expires_at=one_year, key_name="K1"
+        )
+        imp4_code, _ = _https_import(fe2, cert_seq4)
+        for fe in (fe1, fe2, fe3):
+            _wait_lic(fe, lambda s: s.get("status") == "VALID" and s.get("highest_sequence") == 4)
+        resumed_cnt = int(
+            mysql_query(fe1.host, fe1.query_port, "SELECT count(*) FROM live_step2_db.t_boundary", timeout=15.0).rows[0][0]
+        )
+        out["D5_live_expiration_6200_and_renewal"] = {
+            "passed": (
+                expired_blocked_6200
+                and show_lic_while_expired
+                and imp4_code in (200, 202)
+                and resumed_cnt == 4
+            ),
+            "expired_user_query_blocked_6200": expired_blocked_6200,
+            "show_license_allowed_while_expired": show_lic_while_expired,
+            "follower_renewal_http": imp4_code,
+            "resumed_query_row_count": resumed_cnt,
+        }
+
+        # --- D6: Live Signed Trust Rotation (M1:K2,T2), Non-Transitive M2 Rejection, & FE3 Slot Isolation (B13) ---
+        m1_path = ephem.sign_trust_manifest(["K2", "T2"], signing_key_name="T1", sequence=1, output_name="trust-m1")
+        m2_path = ephem.sign_trust_manifest(["K3"], signing_key_name="T2", sequence=2, output_name="trust-m2")
+
+        # D6a: Non-transitive M2 signed by T2 (not built-in) must be rejected on FE3
+        fe3.extra_conf["massdb_license_trust_manifest_signed"] = str(m2_path)
+        harness.rewrite_fe_conf(fe3)
+        harness.stop_fe(fe3)
+        _start_https_fe(fe3, use_helper=False)
+        st_fe3_m2 = _wait_lic(fe3, lambda s: s.get("highest_sequence") == 4)
+        m2_rejected_non_transitive = st_fe3_m2.get("trust_sha256") == builtin_trust_sha
+
+        # Clear M2 from FE3 so FE3 stays on built-in trust while FE1 & FE2 roll to M1
+        fe3.extra_conf.pop("massdb_license_trust_manifest_signed", None)
+        harness.rewrite_fe_conf(fe3)
+
+        # D6b: Rolling restart FE2 then FE1 with M1 (signed by built-in T1)
+        fe2.extra_conf["massdb_license_trust_manifest_signed"] = str(m1_path)
+        harness.rewrite_fe_conf(fe2)
+        harness.stop_fe(fe2)
+        _start_https_fe(fe2, use_helper=False)
+        st_fe2_m1 = _wait_lic(fe2, lambda s: s.get("status") == "VALID" and s.get("highest_sequence") == 4)
+        rotated_trust_sha = st_fe2_m1.get("trust_sha256")
+
+        fe1.extra_conf["massdb_license_trust_manifest_signed"] = str(m1_path)
+        harness.rewrite_fe_conf(fe1)
+        harness.stop_fe(fe1)
+        _start_https_fe(fe1, use_helper=False)
+        st_fe1_m1 = _wait_lic(fe1, lambda s: s.get("status") == "VALID" and s.get("highest_sequence") == 4)
+
+        # Ensure current Master is FE1 or FE2 (both have M1); if FE3 won election, restart FE3 once.
+        master_fe = _find_master()
+        if master_fe.node_id == fe3.node_id:
+            harness.stop_fe(fe3)
+            _start_https_fe(fe3, use_helper=False)
+            master_fe = _find_master()
+
+        # D6c: Import seq=5 (pending renewal signed by NEW key K2) -> FE1/FE2 accept pending cleanly,
+        # while un-updated FE3 isolates only the pending K2 slot (keeping active K1 reads VALID!).
+        cert_seq5, _ = ephem.sign_license(
+            deployment_id=deployment_id,
+            sequence=5,
+            max_fe_nodes=3,
+            max_be_nodes=1,
+            not_before=int(time.time()) + 120,
+            expires_at=one_year + 86400 * 30,
+            key_name="K2",
+        )
+        imp5_code, _ = _https_import(master_fe, cert_seq5)
+        for fe in (fe1, fe2):
+            _wait_lic(
+                fe,
+                lambda s: (
+                    s.get("status") == "VALID"
+                    and s.get("highest_sequence") == 5
+                    and len(s.get("invalid_slots") or []) == 0
+                ),
+            )
+        st_fe3_iso = _wait_lic(
+            fe3,
+            lambda s: (
+                len(s.get("invalid_slots") or []) >= 1
+                and "INVALID_SLOTS_ISOLATED" in (s.get("warnings") or [])
+            ),
+            timeout=30.0,
+        )
+        fe3_isolated_k2 = any(
+            slot.get("key_id") == "ephem-lic-2" and slot.get("reason") == "UNTRUSTED_KEY"
+            for slot in (st_fe3_iso.get("invalid_slots") or [])
+        )
+        fe3_active_still_valid = st_fe3_iso.get("status") == "VALID"
+        active_query_during_fe3_iso = int(
+            mysql_query(fe3.host, fe3.query_port, "SELECT count(*) FROM live_step2_db.t_boundary", timeout=15.0).rows[0][0]
+        )
+
+        # D6d: Install M1 on FE3 and restart -> FE3 automatically clears isolation & converges to VALID
+        fe3.extra_conf["massdb_license_trust_manifest_signed"] = str(m1_path)
+        harness.rewrite_fe_conf(fe3)
+        harness.stop_fe(fe3)
+        _start_https_fe(fe3, use_helper=False)
+        st_fe3_rec = _wait_lic(
+            fe3,
+            lambda s: (
+                s.get("status") == "VALID"
+                and s.get("highest_sequence") == 5
+                and len(s.get("invalid_slots") or []) == 0
+                and "INVALID_SLOTS_ISOLATED" not in (s.get("warnings") or [])
+                and s.get("trust_sha256") == rotated_trust_sha
+            ),
+            timeout=40.0,
+        )
+
+        d6_ok = (
+            m2_rejected_non_transitive
+            and rotated_trust_sha != builtin_trust_sha
+            and st_fe1_m1.get("trust_sha256") == rotated_trust_sha
+            and imp5_code in (200, 202)
+            and fe3_isolated_k2
+            and fe3_active_still_valid
+            and active_query_during_fe3_iso == 4
+            and st_fe3_rec.get("status") == "VALID"
+        )
+        out["D6_live_trust_rotation_and_slot_isolation"] = {
+            "passed": d6_ok,
+            "m2_non_transitive_rejected": m2_rejected_non_transitive,
+            "rotated_trust_sha256": rotated_trust_sha,
+            "k2_seq5_import_http": imp5_code,
+            "fe3_isolated_slots_before_m1": st_fe3_iso.get("invalid_slots"),
+            "fe3_isolated_k2_detected": fe3_isolated_k2,
+            "fe3_active_kept_valid_during_pending_isolation": fe3_active_still_valid,
+            "fe3_query_row_count_during_isolation": active_query_during_fe3_iso,
+            "fe3_recovered_valid_after_m1": st_fe3_rec.get("status") == "VALID",
+        }
+
+        # --- D7: Persistence Across Rolling Restarts + ZGC/BE Memory Telemetry ---
+        master_final = _find_master()
+        final_rows = int(
+            mysql_query(master_final.host, master_final.query_port, "SELECT count(*) FROM live_step2_db.t_boundary", timeout=15.0).rows[0][0]
+        )
+        fe_gc_summaries: Dict[str, Any] = {}
+        gc_all_clean = True
+        for fe in (fe1, fe2, fe3):
+            gc_text = fe.gc_log_path.read_text(encoding="utf-8", errors="replace") if fe.gc_log_path.is_file() else ""
+            gc_sum = parse_gc_log(gc_text)
+            fe_gc_summaries[fe.node_id] = {
+                "zgc_cycle_count": gc_sum.get("zgc_cycle_count"),
+                "zgc_allocation_stalls": gc_sum.get("zgc_allocation_stalls"),
+                "full_gc_total": gc_sum.get("full_gc_total"),
+                "zgc_pause_p99_ms": gc_sum.get("zgc_pause_p99_ms"),
+            }
+            if (gc_sum.get("zgc_allocation_stalls") or 0) != 0 or (gc_sum.get("full_gc_total") or 0) != 0:
+                gc_all_clean = False
+        be_snap = monitor.collect_be_snapshot(be1.host, be1.webserver_port, be1.brpc_port, be1.pid or 0)
+        dmesg_after = check_dmesg_oom(baseline_lines=dmesg_before.get("lines", []))
+        be_metrics = be_snap.get("metrics") or {}
+        out["D7_live_persistence_and_memory_telemetry"] = {
+            "passed": final_rows == 4 and gc_all_clean and dmesg_after.get("new_oom_events", 0) == 0,
+            "final_user_table_rows": final_rows,
+            "fe_zgc_summaries": fe_gc_summaries,
+            "be_jemalloc_frag_ratio": (be_metrics.get("jemalloc") or {}).get("resident_to_allocated_ratio"),
+            "be_untracked_ratio": (be_metrics.get("mem_tracker") or {}).get("untracked_ratio"),
+            "be_rss_bytes": (be_snap.get("proc") or {}).get("vm_rss_bytes"),
+            "dmesg_new_oom_events": dmesg_after.get("new_oom_events", 0),
+        }
+    finally:
+        out["stage_d_teardown"] = harness.stop_all()
+        out["ephemeral_private_keys_removed"] = ephem.cleanup_private_keys()
+        out["prod_doris_fe_jar_untouched"] = sha256_file(prod_fe_jar) == prod_jar_sha_before
+
+    out["passed"] = all(
+        bool(out.get(k, {}).get("passed"))
+        for k in (
+            "D1_live_3fe_1be_bootstrap",
+            "D2_live_https_forwarding_and_receipt",
+            "D3_live_20t_capacity_limit_3fe_1be",
+            "D4_live_fe_be_olap_rfc8259_and_search_3vl",
+            "D5_live_expiration_6200_and_renewal",
+            "D6_live_trust_rotation_and_slot_isolation",
+            "D7_live_persistence_and_memory_telemetry",
+        )
+    ) and bool(out.get("stage_d_teardown", {}).get("clean_teardown")) and bool(out.get("prod_doris_fe_jar_untouched"))
+    return out
+
+
 def run_boundary_step(args: Any, repo_root: Path) -> Dict[str, Any]:
     """Orchestrate the full Step 2 (B01-B20 + M03/M04/M13/M14) verification gate."""
     output_dir = Path(args.output_dir).resolve()
@@ -1647,6 +2242,7 @@ def run_boundary_step(args: Any, repo_root: Path) -> Dict[str, Any]:
     }
 
     live_fe = run_live_fe_boundaries_and_m04(repo_root, output_dir, run_dir, gc_mode=args.gc)
+    live_ephem = run_live_ephemeral_3fe_1be_cluster(repo_root, output_dir, run_dir, gc_mode=args.gc)
     backup_m13 = run_backup_restore_and_m13(repo_root, output_dir, run_dir)
     cli_pkg = run_b17_and_b18_artifact_checks(repo_root, output_dir, run_dir)
     engines_ui = run_be_asan_jvm_junit_and_ui(repo_root, output_dir, run_dir)
@@ -1661,26 +2257,35 @@ def run_boundary_step(args: Any, repo_root: Path) -> Dict[str, Any]:
     ui_ok = bool(engines_ui.get("UI_PLAYWRIGHT_B20_M14", {}).get("passed"))
     ui_cdp = engines_ui.get("UI_PLAYWRIGHT_B20_M14", {}).get("cdp_probe", {})
 
+    d1_ok = bool(live_ephem.get("D1_live_3fe_1be_bootstrap", {}).get("passed"))
+    d2_ok = bool(live_ephem.get("D2_live_https_forwarding_and_receipt", {}).get("passed"))
+    d3_ok = bool(live_ephem.get("D3_live_20t_capacity_limit_3fe_1be", {}).get("passed"))
+    d4_ok = bool(live_ephem.get("D4_live_fe_be_olap_rfc8259_and_search_3vl", {}).get("passed"))
+    d5_ok = bool(live_ephem.get("D5_live_expiration_6200_and_renewal", {}).get("passed"))
+    d6_ok = bool(live_ephem.get("D6_live_trust_rotation_and_slot_isolation", {}).get("passed"))
+    d7_ok = bool(live_ephem.get("D7_live_persistence_and_memory_telemetry", {}).get("passed"))
+    ephem_clean = bool(live_ephem.get("passed"))
+
     matrix = [
-        {"id": "B01", "tier": "JVM_JAR_ORACLE+JUNIT", "passed": bool(jvm_cases.get("B01_B02_B03_image_gate", {}).get("passed")) and junit_ok},
-        {"id": "B02", "tier": "JVM_JAR_ORACLE+JUNIT", "passed": bool(jvm_cases.get("B01_B02_B03_image_gate", {}).get("passed")) and junit_ok},
+        {"id": "B01", "tier": "LIVE_3FE_1BE+JVM_ORACLE+JUNIT", "passed": d1_ok and d7_ok and bool(jvm_cases.get("B01_B02_B03_image_gate", {}).get("passed")) and junit_ok},
+        {"id": "B02", "tier": "LIVE_3FE_1BE+JVM_ORACLE+JUNIT", "passed": d7_ok and bool(jvm_cases.get("B01_B02_B03_image_gate", {}).get("passed")) and junit_ok},
         {"id": "B03", "tier": "LIVE_FE_DISK+JVM_JAR", "passed": bool(live_fe.get("B03_live_disk_format2_rejection", {}).get("passed")) and bool(jvm_cases.get("B01_B02_B03_image_gate", {}).get("passed"))},
-        {"id": "B04", "tier": "BE_ASAN+JDBC_JAR", "passed": be_asan_ok and bool(jvm_cases.get("B04_B05_jdbc_nested_scale", {}).get("passed"))},
-        {"id": "B05", "tier": "BE_ASAN+JDBC_JAR", "passed": be_asan_ok and bool(jvm_cases.get("B04_B05_jdbc_nested_scale", {}).get("passed"))},
+        {"id": "B04", "tier": "LIVE_3FE_1BE+BE_ASAN+JDBC_JAR", "passed": d4_ok and be_asan_ok and bool(jvm_cases.get("B04_B05_jdbc_nested_scale", {}).get("passed"))},
+        {"id": "B05", "tier": "LIVE_3FE_1BE+BE_ASAN+JDBC_JAR", "passed": d4_ok and be_asan_ok and bool(jvm_cases.get("B04_B05_jdbc_nested_scale", {}).get("passed"))},
         {"id": "B06", "tier": "JVM_JAR_100K_TABLETS", "passed": bool(jvm_cases.get("B06_tablet_report_100k", {}).get("passed"))},
         {"id": "B07", "tier": "JVM_JAR_1000_SSD_RACE", "passed": bool(jvm_cases.get("B07_ce2_storage_medium_1000", {}).get("passed"))},
-        {"id": "B08", "tier": "BE_ASAN_8PLUS_SEGMENTS", "passed": be_asan_ok},
-        {"id": "B09", "tier": "JVM_JAR_1030_IMPORTS", "passed": bool(jvm_cases.get("B09_receipt_eviction_1030", {}).get("passed"))},
-        {"id": "B10", "tier": "JVM_JAR+JUNIT_ADMISSION", "passed": bool(jvm_cases.get("B10_time_and_gap_boundaries", {}).get("passed")) and junit_ok},
-        {"id": "B11", "tier": "LIVE_FE_R1+JVM_20T", "passed": bool(live_fe.get("B11_live_20t_r1_guard", {}).get("passed")) and bool(jvm_cases.get("B11_concurrent_be_limit_20t", {}).get("passed"))},
+        {"id": "B08", "tier": "LIVE_3FE_1BE+BE_ASAN_8PLUS_SEG", "passed": d4_ok and be_asan_ok},
+        {"id": "B09", "tier": "LIVE_3FE_RECEIPT+JVM_1030", "passed": d2_ok and bool(jvm_cases.get("B09_receipt_eviction_1030", {}).get("passed"))},
+        {"id": "B10", "tier": "LIVE_3FE_EXPIRE_6200+JVM+JUNIT", "passed": d5_ok and bool(jvm_cases.get("B10_time_and_gap_boundaries", {}).get("passed")) and junit_ok},
+        {"id": "B11", "tier": "LIVE_PROD_R1+LIVE_3FE_20T+JVM", "passed": bool(live_fe.get("B11_live_20t_r1_guard", {}).get("passed")) and d3_ok and bool(jvm_cases.get("B11_concurrent_be_limit_20t", {}).get("passed"))},
         {"id": "B12", "tier": "LIVE_FE_ZGC_LOGS", "passed": bool(live_fe.get("B12_live_sql_redaction", {}).get("passed"))},
-        {"id": "B13", "tier": "LIVE_FE_R1+JVM_ROTATION", "passed": bool(live_fe.get("B13_live_r1_trust_hardening", {}).get("passed")) and bool(jvm_cases.get("B13_trust_rotation_slot_isolation", {}).get("passed"))},
+        {"id": "B13", "tier": "LIVE_PROD_R1+LIVE_3FE_ROTATION", "passed": bool(live_fe.get("B13_live_r1_trust_hardening", {}).get("passed")) and d6_ok and bool(jvm_cases.get("B13_trust_rotation_slot_isolation", {}).get("passed"))},
         {"id": "B14", "tier": "LIVE_WEBHDFS_HTTP_50T_2KPART", "passed": bool(backup_m13.get("B14_webhdfs_2k_part_50_tables", {}).get("passed"))},
         {"id": "B15", "tier": "LIVE_WEBHDFS_TZ_36H_GC", "passed": bool(backup_m13.get("B15_tz_midnight_36h_stale_gc", {}).get("passed"))},
         {"id": "B16", "tier": "LIVE_WEBHDFS_RESTORE_0600", "passed": bool(backup_m13.get("B16_restore_handoff_0600", {}).get("passed"))},
         {"id": "B17", "tier": "LIVE_ARTIFACT_CLI", "passed": bool(cli_pkg.get("B17_license_tools_and_release_probes", {}).get("passed"))},
         {"id": "B18", "tier": "LIVE_PACKAGE_ASSEMBLE_TAMPER", "passed": bool(cli_pkg.get("B18_packaging_and_tamper_checks", {}).get("passed"))},
-        {"id": "B19", "tier": "LIVE_FE_HTTPS+JUNIT_TLS", "passed": bool(live_fe.get("B19_live_https_fe", {}).get("passed")) and junit_ok},
+        {"id": "B19", "tier": "LIVE_3FE_HTTPS_FWD+JUNIT_TLS", "passed": bool(live_fe.get("B19_live_https_fe", {}).get("passed")) and d2_ok and junit_ok},
         {"id": "B20", "tier": "LIVE_CHROMIUM_PLAYWRIGHT", "passed": ui_ok and bool(ui_cdp.get("b20", {}).get("passed"))},
         {"id": "M03", "tier": "JVM_JAR_BOUNDED_STRUCTS", "passed": bool(jvm_cases.get("M03_bounded_structures", {}).get("passed"))},
         {"id": "M04", "tier": "LIVE_FE_1G_ZGC_TIGHT_HEAP", "passed": bool(live_fe.get("M04_live_tight_heap_1g_zgc", {}).get("passed"))},
@@ -1692,6 +2297,7 @@ def run_boundary_step(args: Any, repo_root: Path) -> Dict[str, Any]:
     report.update({
         "finished_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "live_fe": live_fe,
+        "live_ephemeral_3fe_1be": live_ephem,
         "backup_and_m13": backup_m13,
         "artifact_cli_and_packaging": cli_pkg,
         "engines_and_ui": engines_ui,
@@ -1701,7 +2307,7 @@ def run_boundary_step(args: Any, repo_root: Path) -> Dict[str, Any]:
             "stray_be_pids": [pid for pid, _ in stray_be],
             "clean_zero_orphans": clean_zero_orphans,
         },
-        "passed": all(item["passed"] for item in matrix) and clean_zero_orphans,
+        "passed": all(item["passed"] for item in matrix) and ephem_clean and clean_zero_orphans,
     })
 
     report_path = run_dir / "boundary-report.json"

@@ -64,6 +64,7 @@ class FeNodeConfig:
     heap_mb: int = 1024
     extra_conf: Dict[str, str] = dataclasses.field(default_factory=dict)
     helper_addr: Optional[str] = None
+    netns: Optional[str] = None
     pid: Optional[int] = None
 
     @property
@@ -91,6 +92,7 @@ class BeNodeConfig:
     jvm_heap_mb: int = 512
     enable_jemalloc_prof: bool = False
     extra_conf: Dict[str, str] = dataclasses.field(default_factory=dict)
+    netns: Optional[str] = None
     pid: Optional[int] = None
 
     @property
@@ -456,6 +458,108 @@ def _symlink_if_exists(src: Path, dst: Path) -> None:
         dst.symlink_to(src.resolve())
 
 
+class NetnsTopology:
+    """Self-cleaning Linux ip netns + private hub-netns L2 bridge for multi-FE/BE clusters.
+
+    Placing the bridge inside a dedicated hub namespace avoids interference from
+    host-level Docker FORWARD DROP / br_netfilter policies without modifying host
+    iptables or sysctl settings.
+    """
+
+    def __init__(self, tag: str, subnet_octet: int = 99) -> None:
+        clean_tag = "".join(ch for ch in tag if ch.isalnum())[:6] or "bt"
+        self.tag = clean_tag
+        self.subnet_octet = subnet_octet
+        self.hub_ns = f"mb-{clean_tag}-hub"
+        self.bridge_name = f"brmb{clean_tag}"[:15]
+        self.host_veth = f"vh{clean_tag}hst"[:15]
+        self.hub_host_veth = f"vn{clean_tag}hst"[:15]
+        self.gateway_ip = f"10.201.{subnet_octet}.1"
+        self.nodes: Dict[str, Dict[str, str]] = {}
+        self._active = False
+
+    def register_node(self, node_id: str, last_octet: int) -> Tuple[str, str]:
+        idx = len(self.nodes) + 1
+        ns_name = f"mb-{self.tag}-{node_id}"
+        ip_addr = f"10.201.{self.subnet_octet}.{last_octet}"
+        veth_hub = f"vh{self.tag}n{idx}"[:15]
+        veth_ns = f"vn{self.tag}n{idx}"[:15]
+        self.nodes[node_id] = {
+            "ns": ns_name,
+            "ip": ip_addr,
+            "veth_hub": veth_hub,
+            "veth_ns": veth_ns,
+        }
+        return ip_addr, ns_name
+
+    @staticmethod
+    def _ip(args: Sequence[str], check: bool = True) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["/usr/sbin/ip", *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+            check=check,
+        )
+
+    def setup(self) -> None:
+        if self._active:
+            return
+        self.teardown()
+        try:
+            self._ip(["netns", "add", self.hub_ns])
+            self._ip(["netns", "exec", self.hub_ns, "/usr/sbin/ip", "link", "set", "lo", "up"])
+            self._ip(["netns", "exec", self.hub_ns, "/usr/sbin/ip", "link", "add", self.bridge_name, "type", "bridge"])
+            self._ip(["netns", "exec", self.hub_ns, "/usr/sbin/ip", "link", "set", self.bridge_name, "up"])
+
+            # Connect host namespace to private hub bridge so host test runner can reach all nodes.
+            self._ip(["link", "add", self.host_veth, "type", "veth", "peer", "name", self.hub_host_veth])
+            self._ip(["addr", "add", f"{self.gateway_ip}/24", "dev", self.host_veth])
+            self._ip(["link", "set", self.host_veth, "up"])
+            self._ip(["link", "set", self.hub_host_veth, "netns", self.hub_ns])
+            self._ip(["netns", "exec", self.hub_ns, "/usr/sbin/ip", "link", "set", self.hub_host_veth, "master", self.bridge_name, "up"])
+
+            for info in self.nodes.values():
+                self._ip(["netns", "add", info["ns"]])
+                self._ip(["link", "add", info["veth_hub"], "type", "veth", "peer", "name", info["veth_ns"]])
+                self._ip(["link", "set", info["veth_hub"], "netns", self.hub_ns])
+                self._ip(["link", "set", info["veth_ns"], "netns", info["ns"]])
+                self._ip(["netns", "exec", self.hub_ns, "/usr/sbin/ip", "link", "set", info["veth_hub"], "master", self.bridge_name, "up"])
+                self._ip(["netns", "exec", info["ns"], "/usr/sbin/ip", "link", "set", "lo", "up"])
+                self._ip(["netns", "exec", info["ns"], "/usr/sbin/ip", "addr", "add", f"{info['ip']}/24", "dev", info["veth_ns"]])
+                self._ip(["netns", "exec", info["ns"], "/usr/sbin/ip", "link", "set", info["veth_ns"], "up"])
+                self._ip(["netns", "exec", info["ns"], "/usr/sbin/ip", "route", "replace", "default", "via", self.gateway_ip])
+            self._active = True
+        except Exception:
+            self.teardown()
+            raise
+
+    def disconnect_node(self, node_id: str) -> None:
+        """Sever a node's L2 bridge link inside the private hub namespace."""
+        self._ip(["netns", "exec", self.hub_ns, "/usr/sbin/ip", "link", "set", self.nodes[node_id]["veth_hub"], "down"])
+
+    def reconnect_node(self, node_id: str) -> None:
+        """Restore a node's L2 bridge link inside the private hub namespace."""
+        self._ip(["netns", "exec", self.hub_ns, "/usr/sbin/ip", "link", "set", self.nodes[node_id]["veth_hub"], "up"])
+
+    def teardown(self) -> Dict[str, Any]:
+        for info in self.nodes.values():
+            self._ip(["netns", "del", info["ns"]], check=False)
+        self._ip(["netns", "del", self.hub_ns], check=False)
+        self._ip(["link", "del", self.host_veth], check=False)
+        self._active = False
+        ns_list = self._ip(["netns", "list"], check=False).stdout
+        expected_removed = [self.hub_ns, *(info["ns"] for info in self.nodes.values())]
+        leftover_ns = [ns for ns in expected_removed if ns in ns_list]
+        host_veth_exists = self._ip(["link", "show", self.host_veth], check=False).returncode == 0
+        return {
+            "leftover_namespaces": leftover_ns,
+            "host_veth_removed": not host_veth_exists,
+            "clean_netns_teardown": len(leftover_ns) == 0 and not host_veth_exists,
+        }
+
+
 class ClusterHarness:
     """Provisions, runs, queries, and cleanly tears down isolated FE/BE clusters."""
 
@@ -474,6 +578,9 @@ class ClusterHarness:
         java_home: Optional[str] = None,
         fe_extra_conf: Optional[Dict[str, str]] = None,
         be_extra_conf: Optional[Dict[str, str]] = None,
+        fe_jar_override: Optional[Path] = None,
+        use_netns: bool = False,
+        netns_subnet_octet: int = 99,
     ) -> None:
         self.output_dir = output_dir.resolve()
         self.fe_dist = self.output_dir / "fe"
@@ -481,73 +588,139 @@ class ClusterHarness:
         self.run_dir = run_dir.resolve()
         self.java_home = detect_java_home(java_home)
         self.gc_mode = gc_mode
+        self.fe_jar_override = fe_jar_override.resolve() if fe_jar_override is not None else None
+        self.use_netns = use_netns
+        self.netns_topology: Optional[NetnsTopology] = (
+            NetnsTopology(tag=f"{os.getpid() % 10000:04d}", subnet_octet=netns_subnet_octet)
+            if use_netns
+            else None
+        )
         self.fe_nodes: List[FeNodeConfig] = []
         self.be_nodes: List[BeNodeConfig] = []
 
         if not (self.fe_dist / "lib" / "doris-fe.jar").is_file():
             raise FileNotFoundError(f"FE distribution missing: {self.fe_dist / 'lib' / 'doris-fe.jar'}")
+        if self.fe_jar_override is not None and not self.fe_jar_override.is_file():
+            raise FileNotFoundError(f"FE JAR override missing: {self.fe_jar_override}")
         if be_count > 0 and not (self.be_dist / "lib" / "doris_be").is_file():
             raise FileNotFoundError(f"BE distribution missing: {self.be_dist / 'lib' / 'doris_be'}")
 
-        ports_needed = fe_count * 5 + be_count * 5
-        ports = allocate_free_ports(ports_needed, start_port=base_port)
-        cursor = 0
-
-        master_edit_log_addr: Optional[str] = None
-        for idx in range(fe_count):
-            fe_ports = ports[cursor : cursor + 5]
-            cursor += 5
-            node_id = f"fe{idx + 1}"
-            home = self.run_dir / node_id
-            helper = None if idx == 0 else master_edit_log_addr
-            if idx == 0:
-                master_edit_log_addr = f"127.0.0.1:{fe_ports[3]}"
-            self.fe_nodes.append(
-                FeNodeConfig(
-                    node_id=node_id,
-                    host="127.0.0.1",
-                    http_port=fe_ports[0],
-                    rpc_port=fe_ports[1],
-                    query_port=fe_ports[2],
-                    edit_log_port=fe_ports[3],
-                    arrow_flight_sql_port=fe_ports[4],
-                    home_dir=home,
-                    meta_dir=home / "doris-meta",
-                    log_dir=home / "log",
-                    gc_mode=gc_mode,
-                    heap_mb=fe_heap_mb,
-                    extra_conf=dict(fe_extra_conf or {}),
-                    helper_addr=helper,
+        if use_netns:
+            assert self.netns_topology is not None
+            fe_shared_ports = [base_port + i for i in range(5)]
+            be_shared_ports = [base_port + 10 + i for i in range(5)]
+            master_edit_log_addr: Optional[str] = None
+            for idx in range(fe_count):
+                node_id = f"fe{idx + 1}"
+                ip_addr, ns_name = self.netns_topology.register_node(node_id, 11 + idx)
+                home = self.run_dir / node_id
+                helper = None if idx == 0 else master_edit_log_addr
+                if idx == 0:
+                    master_edit_log_addr = f"{ip_addr}:{fe_shared_ports[3]}"
+                self.fe_nodes.append(
+                    FeNodeConfig(
+                        node_id=node_id,
+                        host=ip_addr,
+                        http_port=fe_shared_ports[0],
+                        rpc_port=fe_shared_ports[1],
+                        query_port=fe_shared_ports[2],
+                        edit_log_port=fe_shared_ports[3],
+                        arrow_flight_sql_port=fe_shared_ports[4],
+                        home_dir=home,
+                        meta_dir=home / "doris-meta",
+                        log_dir=home / "log",
+                        gc_mode=gc_mode,
+                        heap_mb=fe_heap_mb,
+                        extra_conf=dict(fe_extra_conf or {}),
+                        helper_addr=helper,
+                        netns=ns_name,
+                    )
                 )
-            )
-
-        for idx in range(be_count):
-            be_ports = ports[cursor : cursor + 5]
-            cursor += 5
-            node_id = f"be{idx + 1}"
-            home = self.run_dir / node_id
-            self.be_nodes.append(
-                BeNodeConfig(
-                    node_id=node_id,
-                    host="127.0.0.1",
-                    be_port=be_ports[0],
-                    webserver_port=be_ports[1],
-                    heartbeat_service_port=be_ports[2],
-                    brpc_port=be_ports[3],
-                    arrow_flight_sql_port=be_ports[4],
-                    home_dir=home,
-                    storage_dir=home / "storage",
-                    log_dir=home / "log",
-                    mem_limit=be_mem_limit,
-                    jvm_heap_mb=be_jvm_heap_mb,
-                    enable_jemalloc_prof=enable_jemalloc_prof,
-                    extra_conf=dict(be_extra_conf or {}),
+            for idx in range(be_count):
+                node_id = f"be{idx + 1}"
+                ip_addr, ns_name = self.netns_topology.register_node(node_id, 21 + idx)
+                home = self.run_dir / node_id
+                self.be_nodes.append(
+                    BeNodeConfig(
+                        node_id=node_id,
+                        host=ip_addr,
+                        be_port=be_shared_ports[0],
+                        webserver_port=be_shared_ports[1],
+                        heartbeat_service_port=be_shared_ports[2],
+                        brpc_port=be_shared_ports[3],
+                        arrow_flight_sql_port=be_shared_ports[4],
+                        home_dir=home,
+                        storage_dir=home / "storage",
+                        log_dir=home / "log",
+                        mem_limit=be_mem_limit,
+                        jvm_heap_mb=be_jvm_heap_mb,
+                        enable_jemalloc_prof=enable_jemalloc_prof,
+                        extra_conf=dict(be_extra_conf or {}),
+                        netns=ns_name,
+                    )
                 )
-            )
+        else:
+            ports_needed = fe_count * 5 + be_count * 5
+            ports = allocate_free_ports(ports_needed, start_port=base_port)
+            cursor = 0
+
+            master_edit_log_addr = None
+            for idx in range(fe_count):
+                fe_ports = ports[cursor : cursor + 5]
+                cursor += 5
+                node_id = f"fe{idx + 1}"
+                home = self.run_dir / node_id
+                helper = None if idx == 0 else master_edit_log_addr
+                if idx == 0:
+                    master_edit_log_addr = f"127.0.0.1:{fe_ports[3]}"
+                self.fe_nodes.append(
+                    FeNodeConfig(
+                        node_id=node_id,
+                        host="127.0.0.1",
+                        http_port=fe_ports[0],
+                        rpc_port=fe_ports[1],
+                        query_port=fe_ports[2],
+                        edit_log_port=fe_ports[3],
+                        arrow_flight_sql_port=fe_ports[4],
+                        home_dir=home,
+                        meta_dir=home / "doris-meta",
+                        log_dir=home / "log",
+                        gc_mode=gc_mode,
+                        heap_mb=fe_heap_mb,
+                        extra_conf=dict(fe_extra_conf or {}),
+                        helper_addr=helper,
+                    )
+                )
+
+            for idx in range(be_count):
+                be_ports = ports[cursor : cursor + 5]
+                cursor += 5
+                node_id = f"be{idx + 1}"
+                home = self.run_dir / node_id
+                self.be_nodes.append(
+                    BeNodeConfig(
+                        node_id=node_id,
+                        host="127.0.0.1",
+                        be_port=be_ports[0],
+                        webserver_port=be_ports[1],
+                        heartbeat_service_port=be_ports[2],
+                        brpc_port=be_ports[3],
+                        arrow_flight_sql_port=be_ports[4],
+                        home_dir=home,
+                        storage_dir=home / "storage",
+                        log_dir=home / "log",
+                        mem_limit=be_mem_limit,
+                        jvm_heap_mb=be_jvm_heap_mb,
+                        enable_jemalloc_prof=enable_jemalloc_prof,
+                        extra_conf=dict(be_extra_conf or {}),
+                    )
+                )
 
     def stage_nodes(self) -> None:
         """Create isolated per-node directories sharing read-only dist libs via symlinks."""
         self.run_dir.mkdir(parents=True, exist_ok=True)
+        if self.netns_topology is not None:
+            self.netns_topology.setup()
         for fe in self.fe_nodes:
             self._stage_fe_node(fe)
         for be in self.be_nodes:
@@ -566,8 +739,21 @@ class ClusterHarness:
             shutil.copytree(self.fe_dist / "conf", conf_dir)
         (conf_dir / "fe.conf").write_text(render_fe_conf(node, self.java_home), encoding="utf-8")
 
+        if self.fe_jar_override is None:
+            _symlink_if_exists(self.fe_dist / "lib", node.home_dir / "lib")
+        else:
+            lib_dir = node.home_dir / "lib"
+            lib_dir.mkdir(parents=True, exist_ok=True)
+            for item in (self.fe_dist / "lib").iterdir():
+                dst = lib_dir / item.name
+                if dst.exists() or dst.is_symlink():
+                    continue
+                if item.name == "doris-fe.jar":
+                    dst.symlink_to(self.fe_jar_override)
+                else:
+                    dst.symlink_to(item.resolve())
+
         for name in (
-            "lib",
             "webroot",
             "minidump",
             "arthas",
@@ -576,6 +762,18 @@ class ClusterHarness:
             "licenses",
         ):
             _symlink_if_exists(self.fe_dist / name, node.home_dir / name)
+
+    def rewrite_fe_conf(self, node: FeNodeConfig) -> None:
+        """Re-render a staged FE node's fe.conf after mutating node.extra_conf."""
+        (node.home_dir / "conf" / "fe.conf").write_text(
+            render_fe_conf(node, self.java_home), encoding="utf-8"
+        )
+
+    def stop_fe(self, node: FeNodeConfig, grace_seconds: float = 15.0) -> None:
+        """Stop a single FE node cleanly."""
+        stopped: List[str] = []
+        force_killed: List[int] = []
+        self._stop_single_node(node, "stop_fe.sh", grace_seconds, stopped, force_killed)
 
     def _stage_be_node(self, node: BeNodeConfig) -> None:
         node.home_dir.mkdir(parents=True, exist_ok=True)
@@ -598,6 +796,8 @@ class ClusterHarness:
         cmd = ["bash", str(node.home_dir / "bin" / "start_fe.sh"), "--daemon"]
         if use_helper and node.helper_addr:
             cmd.extend(["--helper", node.helper_addr])
+        if node.netns:
+            cmd = ["/usr/sbin/ip", "netns", "exec", node.netns, *cmd]
         env = build_clean_subprocess_env(self.java_home)
         proc = subprocess.run(
             cmd,
@@ -622,6 +822,8 @@ class ClusterHarness:
     def start_be(self, node: BeNodeConfig, wait_timeout: float = 90.0) -> int:
         """Start a BE node as a daemon and wait for HTTP /api/health readiness."""
         cmd = ["bash", str(node.home_dir / "bin" / "start_be.sh"), "--daemon"]
+        if node.netns:
+            cmd = ["/usr/sbin/ip", "netns", "exec", node.netns, *cmd]
         env = build_clean_subprocess_env(self.java_home, extra={"SKIP_CHECK_ULIMIT": "true"})
         proc = subprocess.run(
             cmd,
@@ -738,11 +940,18 @@ class ClusterHarness:
             time.sleep(1.0)
 
         remaining_in_run_dir = find_processes_matching(str(self.run_dir))
+        netns_res: Optional[Dict[str, Any]] = None
+        if self.netns_topology is not None:
+            netns_res = self.netns_topology.teardown()
         return {
             "stopped_nodes": stopped,
             "force_killed_pids": force_killed,
             "remaining_run_dir_pids": [pid for pid, _ in remaining_in_run_dir],
-            "clean_teardown": len(remaining_in_run_dir) == 0,
+            "netns_teardown": netns_res,
+            "clean_teardown": (
+                len(remaining_in_run_dir) == 0
+                and (netns_res is None or bool(netns_res.get("clean_netns_teardown")))
+            ),
         }
 
     def _stop_single_node(
