@@ -632,6 +632,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(summary, indent=2, ensure_ascii=False))
         return 0 if report["passed"] else 1
 
+    if args.step == "boundary":
+        from boundary_suite import run_boundary_step  # noqa: E402
+
+        report = run_boundary_step(args, repo_root)
+        summary = {
+            "step": report["step"],
+            "gc_mode": report["gc_mode"],
+            "passed": report["passed"],
+            "report_path": report["report_path"],
+            "passed_count": sum(1 for item in report["matrix"] if item["passed"]),
+            "total_count": len(report["matrix"]),
+            "clean_zero_orphans": report["teardown_global"]["clean_zero_orphans"],
+            "matrix": report["matrix"],
+        }
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0 if report["passed"] else 1
+
     print(
         json.dumps(
             {

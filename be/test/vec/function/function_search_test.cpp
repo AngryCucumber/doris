@@ -2579,4 +2579,138 @@ TEST_F(FunctionSearchTest, TestMultiSegment3VLPropertyEquivalence) {
     }
 }
 
+TEST_F(FunctionSearchTest, TestEightPlusSegments3VLBoundaryOracle) {
+    namespace qv2 = segment_v2::inverted_index::query_v2;
+    enum Tri : uint8_t { TRI_FALSE = 0, TRI_TRUE = 1, TRI_NULL = 2 };
+
+    // 80 rows with max_buffered=8 guarantees >= 10 CLucene sub-segments covering:
+    // seg0: all-NULL, seg1: all-TRUE, seg2: all-FALSE, seg3..9: mixed + boundary doc_ids 0 and 79.
+    const size_t num_rows = 80;
+    const int max_buffered = 8;
+    const std::string field_names[3] = {"a", "b", "c"};
+    const std::wstring wfield_names[3] = {L"a", L"b", L"c"};
+    const std::string match_tokens[3] = {"alpha", "beta", "gamma"};
+    const std::wstring wmatch_tokens[3] = {L"alpha", L"beta", L"gamma"};
+    const std::string binding_keys[3] = {"a#0", "b#0", "c#0"};
+
+    std::vector<std::vector<Tri>> truth(3, std::vector<Tri>(num_rows));
+    std::vector<std::vector<std::string>> texts(3, std::vector<std::string>(num_rows));
+    std::shared_ptr<roaring::Roaring> null_bms[3];
+    for (int f = 0; f < 3; ++f) {
+        null_bms[f] = std::make_shared<roaring::Roaring>();
+        for (size_t r = 0; r < num_rows; ++r) {
+            size_t seg = r / 8;
+            Tri val = TRI_FALSE;
+            if (seg == 0) {
+                val = (f == 0) ? TRI_NULL : (r % 2 == 0 ? TRI_TRUE : TRI_NULL);
+            } else if (seg == 1) {
+                val = TRI_TRUE;
+            } else if (seg == 2) {
+                val = TRI_FALSE;
+            } else if (seg == 3) {
+                val = TRI_NULL; // all-NULL segment across all 3 fields
+            } else {
+                val = static_cast<Tri>((r * 7 + f * 3 + seg) % 3);
+            }
+            truth[f][r] = val;
+            if (val == TRI_TRUE) {
+                texts[f][r] = match_tokens[f];
+            } else if (val == TRI_FALSE) {
+                texts[f][r] = "other";
+            } else {
+                texts[f][r] = "";
+                null_bms[f]->add(static_cast<uint32_t>(r));
+            }
+        }
+    }
+
+    auto ctx = std::make_shared<IndexQueryContext>();
+    ctx->collection_statistics = std::make_shared<CollectionStatistics>();
+    ctx->collection_similarity = std::make_shared<CollectionSimilarity>();
+    std::unique_ptr<segment_v2::InvertedIndexQueryCache> cache(
+            segment_v2::InvertedIndexQueryCache::create_global_cache(4 * 1024 * 1024));
+
+    std::string dirs[3];
+    std::shared_ptr<lucene::index::IndexReader> readers[3];
+    for (int f = 0; f < 3; ++f) {
+        dirs[f] = "./ut_dir/function_search_8seg_" + field_names[f];
+        readers[f] = create_multi_segment_reader(dirs[f], field_names[f], texts[f], max_buffered);
+        ASSERT_NE(qv2::sub_readers(readers[f].get()), nullptr);
+        ASSERT_GE(qv2::sub_readers(readers[f].get())->length, 8);
+    }
+
+    StaticNullIterator iter_a(cache.get(), "a", null_bms[0]);
+    StaticNullIterator iter_b(cache.get(), "b", null_bms[1]);
+    StaticNullIterator iter_c(cache.get(), "c", null_bms[2]);
+    MapNullResolver resolver({{"a", &iter_a}, {"b", &iter_b}, {"c", &iter_c}});
+
+    qv2::QueryExecutionContext exec_ctx;
+    exec_ctx.segment_num_rows = static_cast<uint32_t>(num_rows);
+    exec_ctx.readers = {readers[0], readers[1], readers[2]};
+    for (int f = 0; f < 3; ++f) {
+        exec_ctx.reader_bindings[binding_keys[f]] = readers[f];
+        exec_ctx.field_reader_bindings[wfield_names[f]] = readers[f];
+        exec_ctx.binding_fields[binding_keys[f]] = {field_names[f], field_names[f],
+                                                    wfield_names[f]};
+    }
+    exec_ctx.null_resolver = &resolver;
+
+    auto tri_not = [](Tri v) -> Tri {
+        return v == TRI_NULL ? TRI_NULL : (v == TRI_TRUE ? TRI_FALSE : TRI_TRUE);
+    };
+    auto tri_and = [](Tri x, Tri y) -> Tri {
+        if (x == TRI_FALSE || y == TRI_FALSE) return TRI_FALSE;
+        if (x == TRI_NULL || y == TRI_NULL) return TRI_NULL;
+        return TRI_TRUE;
+    };
+    auto tri_or = [](Tri x, Tri y) -> Tri {
+        if (x == TRI_TRUE || y == TRI_TRUE) return TRI_TRUE;
+        if (x == TRI_NULL || y == TRI_NULL) return TRI_NULL;
+        return TRI_FALSE;
+    };
+
+    // Query: (NOT a) AND (b OR (NOT c)) across >= 8 segments.
+    auto qa = std::make_shared<qv2::TermQuery>(ctx, wfield_names[0], wmatch_tokens[0]);
+    auto qb = std::make_shared<qv2::TermQuery>(ctx, wfield_names[1], wmatch_tokens[1]);
+    auto qc = std::make_shared<qv2::TermQuery>(ctx, wfield_names[2], wmatch_tokens[2]);
+
+    qv2::OperatorBooleanQueryBuilder not_a_b(qv2::OperatorType::OP_NOT);
+    not_a_b.add(qa, binding_keys[0]);
+    qv2::OperatorBooleanQueryBuilder not_c_b(qv2::OperatorType::OP_NOT);
+    not_c_b.add(qc, binding_keys[2]);
+    qv2::OperatorBooleanQueryBuilder b_or_not_c(qv2::OperatorType::OP_OR);
+    b_or_not_c.add(qb, binding_keys[1]);
+    b_or_not_c.add(not_c_b.build(), "");
+    qv2::OperatorBooleanQueryBuilder root(qv2::OperatorType::OP_AND);
+    root.add(not_a_b.build(), "");
+    root.add(b_or_not_c.build(), "");
+
+    auto weight = root.build()->weight(false);
+    auto true_bm = std::make_shared<roaring::Roaring>();
+    auto null_bm = std::make_shared<roaring::Roaring>();
+    qv2::collect_multi_segment_doc_set(weight, exec_ctx, "", true_bm, nullptr, false, null_bm);
+    InvertedIndexResultBitmap res(true_bm, null_bm);
+    res.mask_out_null();
+
+    roaring::Roaring expected_true;
+    roaring::Roaring expected_null;
+    for (size_t r = 0; r < num_rows; ++r) {
+        Tri expected = tri_and(tri_not(truth[0][r]), tri_or(truth[1][r], tri_not(truth[2][r])));
+        if (expected == TRI_TRUE) {
+            expected_true.add(static_cast<uint32_t>(r));
+        } else if (expected == TRI_NULL) {
+            expected_null.add(static_cast<uint32_t>(r));
+        }
+    }
+    EXPECT_EQ(expected_true, *res.get_data_bitmap());
+    EXPECT_EQ(expected_null, *res.get_null_bitmap());
+    EXPECT_TRUE((*res.get_data_bitmap() & *res.get_null_bitmap()).isEmpty());
+
+    exec_ctx = {};
+    for (int f = 0; f < 3; ++f) {
+        readers[f].reset();
+        EXPECT_TRUE(io::global_local_filesystem()->delete_directory(dirs[f]).ok());
+    }
+}
+
 } // namespace doris::vectorized

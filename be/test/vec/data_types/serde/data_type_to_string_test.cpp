@@ -299,4 +299,115 @@ TEST(ToStringMethodTest, PropertyRfc8259BijectionAcross200RandomizedArrays) {
         }
     }
 }
+
+TEST(ToStringMethodTest, ExtremeSize4MiBAnd10kElementArrayRfc8259Test) {
+    auto nullable_str = std::make_shared<DataTypeNullable>(std::make_shared<DataTypeString>());
+    auto arr_type = std::make_shared<DataTypeArray>(nullable_str);
+    auto opts = DataTypeSerDe::get_default_format_options();
+    opts.escape_nested_string_to_json = true;
+
+    // 1. Single 4 MiB string containing quotes, backslashes, control chars 0x00..0x1F, and UTF-8.
+    std::string four_mib;
+    four_mib.reserve(4 * 1024 * 1024 + 64);
+    for (int c = 0; c < 0x20; ++c) {
+        four_mib.push_back(static_cast<char>(c));
+    }
+    const std::string chunk = "alpha\"beta\\gamma\n\t中文🚀";
+    while (four_mib.size() < 4 * 1024 * 1024) {
+        four_mib += chunk;
+    }
+    Array big_arr;
+    big_arr.push_back(Field::create_field<TYPE_STRING>(four_mib));
+    big_arr.push_back(Field()); // NULL
+    big_arr.push_back(Field::create_field<TYPE_STRING>(String("")));
+    big_arr.push_back(Field::create_field<TYPE_STRING>(String("null")));
+    {
+        auto col = arr_type->create_column();
+        col->insert(Field::create_field<TYPE_ARRAY>(big_arr));
+        auto out = ColumnString::create();
+        BufferWritable bw(*out);
+        arr_type->get_serde()->to_string(*col, 0, bw, opts);
+        bw.commit();
+        std::string encoded = out->get_data_at(0).to_string();
+        rapidjson::Document doc;
+        doc.Parse(encoded.data(), encoded.size());
+        ASSERT_FALSE(doc.HasParseError());
+        ASSERT_TRUE(doc.IsArray());
+        ASSERT_EQ(4u, doc.Size());
+        ASSERT_EQ(four_mib, std::string(doc[0].GetString(), doc[0].GetStringLength()));
+        ASSERT_TRUE(doc[1].IsNull());
+        ASSERT_EQ("", std::string(doc[2].GetString(), doc[2].GetStringLength()));
+        ASSERT_EQ("null", std::string(doc[3].GetString(), doc[3].GetStringLength()));
+    }
+
+    // 2. 10,000-element array with mixed special strings and NULLs.
+    Array wide_arr;
+    wide_arr.reserve(10000);
+    std::vector<std::optional<std::string>> expected_wide;
+    expected_wide.reserve(10000);
+    for (size_t i = 0; i < 10000; ++i) {
+        if (i % 10 == 0) {
+            wide_arr.push_back(Field());
+            expected_wide.emplace_back(std::nullopt);
+        } else {
+            std::string val = "row_" + std::to_string(i) + "_\"q\"_\\b_\n";
+            val.push_back(static_cast<char>(i % 0x20));
+            val += "中文";
+            wide_arr.push_back(Field::create_field<TYPE_STRING>(val));
+            expected_wide.emplace_back(std::move(val));
+        }
+    }
+    {
+        auto col = arr_type->create_column();
+        col->insert(Field::create_field<TYPE_ARRAY>(wide_arr));
+        auto out = ColumnString::create();
+        BufferWritable bw(*out);
+        arr_type->get_serde()->to_string(*col, 0, bw, opts);
+        bw.commit();
+        std::string encoded = out->get_data_at(0).to_string();
+        rapidjson::Document doc;
+        doc.Parse(encoded.data(), encoded.size());
+        ASSERT_FALSE(doc.HasParseError());
+        ASSERT_TRUE(doc.IsArray());
+        ASSERT_EQ(10000u, doc.Size());
+        for (size_t i = 0; i < 10000; ++i) {
+            const auto& elem = doc[static_cast<rapidjson::SizeType>(i)];
+            if (!expected_wide[i].has_value()) {
+                ASSERT_TRUE(elem.IsNull());
+            } else {
+                ASSERT_TRUE(elem.IsString());
+                ASSERT_EQ(*expected_wide[i], std::string(elem.GetString(), elem.GetStringLength()));
+            }
+        }
+    }
+
+    // 3. 4-level nested ARRAY<ARRAY<ARRAY<ARRAY<STRING>>>> round-trip.
+    auto l2 = std::make_shared<DataTypeArray>(std::make_shared<DataTypeNullable>(arr_type));
+    auto l3 = std::make_shared<DataTypeArray>(std::make_shared<DataTypeNullable>(l2));
+    auto l4 = std::make_shared<DataTypeArray>(std::make_shared<DataTypeNullable>(l3));
+    Array a1;
+    a1.push_back(Field::create_field<TYPE_STRING>(String("deep\"\\\n\x01🚀")));
+    a1.push_back(Field());
+    Array a2;
+    a2.push_back(Field::create_field<TYPE_ARRAY>(a1));
+    Array a3;
+    a3.push_back(Field::create_field<TYPE_ARRAY>(a2));
+    Array a4;
+    a4.push_back(Field::create_field<TYPE_ARRAY>(a3));
+    {
+        auto col = l4->create_column();
+        col->insert(Field::create_field<TYPE_ARRAY>(a4));
+        auto out = ColumnString::create();
+        BufferWritable bw(*out);
+        l4->get_serde()->to_string(*col, 0, bw, opts);
+        bw.commit();
+        std::string encoded = out->get_data_at(0).to_string();
+        rapidjson::Document doc;
+        doc.Parse(encoded.data(), encoded.size());
+        ASSERT_FALSE(doc.HasParseError());
+        ASSERT_EQ(std::string("deep\"\\\n\x01🚀"),
+                  std::string(doc[0][0][0][0].GetString(), doc[0][0][0][0].GetStringLength()));
+        ASSERT_TRUE(doc[0][0][0][1].IsNull());
+    }
+}
 } // namespace doris::vectorized

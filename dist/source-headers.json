@@ -107,10 +107,13 @@
     "fe/fe-core/src/test/java/org/apache/doris/massdb/httpv2/HttpsStartupTest.java",
     "tools/backup-restore/massdb_backup.py",
     "tools/backup-restore/test_massdb_backup.py",
+    "tools/backtest/BoundaryScaleProbe.java",
+    "tools/backtest/boundary_suite.py",
     "tools/backtest/cluster_harness.py",
     "tools/backtest/memory_monitor.py",
     "tools/backtest/run_backtest.py",
     "tools/backtest/test_backtest_suite.py",
+    "tools/backtest/ui_memory_probe.cjs",
     "fe/be-java-extensions/jdbc-scanner/src/test/java/org/apache/doris/jdbc/MySQLJdbcExecutorTest.java"
   ],
   "apache": [
