@@ -49,8 +49,10 @@ import org.junit.Test;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 
@@ -69,7 +71,7 @@ public class ReportHandlerTest {
     }
 
     private Backend addBackend(long beId) {
-        Backend backend = new Backend(beId, "192.168.7." + (beId % 250), 9050);
+        Backend backend = new Backend(beId, "192.168.7." + Math.floorMod(beId, 250L), 9050);
         backend.setBePort(9060);
         systemInfoService.addBackend(backend);
         return backend;
@@ -305,6 +307,208 @@ public class ReportHandlerTest {
             fresh.put(9001L, TStorageMedium.HDD);
             env.publishStorageMediumMapFromCollector(gen2, fresh, Collections.emptyMap(), System.currentTimeMillis());
             Assert.assertEquals(TStorageMedium.HDD, env.getPartitionIdToStorageMediumMap().get(9001L));
+        } finally {
+            Config.storage_medium_map_cache_second = originalCacheSec;
+            Config.disable_storage_medium_check = originalDisableCheck;
+        }
+    }
+
+    @Test
+    public void testPropertyPutToQueueZeroOrphansAndVersionMonotonicityAcross50Seeds() throws Exception {
+        for (long seed = 1; seed <= 50; seed++) {
+            Random rng = new Random(seed * 0x9E3779B97F4A7C15L);
+            ReportHandler handler = new ReportHandler();
+            List<BlockingQueue<?>> queues = Deencapsulation.getField(handler, "reportQueues");
+            int numBackends = 4;
+            long[] beIds = new long[] {-100L - seed, -1L, 0L, 50000L + seed};
+            Backend[] backends = new Backend[numBackends];
+            for (int i = 0; i < numBackends; i++) {
+                backends[i] = addBackend(beIds[i]);
+            }
+            Map<Long, Long> expectedQueuedMaxVer = new HashMap<>();
+            for (int step = 0; step < 60; step++) {
+                int idx = rng.nextInt(numBackends);
+                long beId = beIds[idx];
+                if (rng.nextInt(3) == 0) {
+                    int shard = (int) Math.floorMod(beId, (long) queues.size());
+                    if (!queues.get(shard).isEmpty()) {
+                        Object taken = Deencapsulation.invoke(handler, "takeReportTask", shard);
+                        Assert.assertNotNull(taken);
+                        long takenBe = Deencapsulation.getField(taken, "beId");
+                        long takenVer = Deencapsulation.getField(taken, "reportVersion");
+                        Assert.assertEquals(expectedQueuedMaxVer.remove(takenBe), Long.valueOf(takenVer));
+                    }
+                    continue;
+                }
+                long ver = 1L + rng.nextInt(25);
+                TReportRequest req = new TReportRequest();
+                req.setBackend(new TBackend(backends[idx].getHost(),
+                        backends[idx].getBePort(), backends[idx].getHttpPort()));
+                req.setTablets(Maps.newHashMap());
+                req.setReportVersion(ver);
+                boolean interrupted = rng.nextInt(5) == 0;
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                try {
+                    Assert.assertEquals(TStatusCode.OK, handler.handleReport(req).getStatus().getStatusCode());
+                } finally {
+                    Thread.interrupted();
+                }
+                expectedQueuedMaxVer.merge(beId, ver, Math::max);
+                int totalQueueSize = Deencapsulation.invoke(handler, "getTotalQueueSize");
+                Assert.assertEquals("seed=" + seed + " step=" + step, expectedQueuedMaxVer.size(), totalQueueSize);
+            }
+            // Drain remaining tasks and verify exact key & max-version parity (zero orphans).
+            for (int shard = 0; shard < queues.size(); shard++) {
+                while (!queues.get(shard).isEmpty()) {
+                    Object taken = Deencapsulation.invoke(handler, "takeReportTask", shard);
+                    long takenBe = Deencapsulation.getField(taken, "beId");
+                    long takenVer = Deencapsulation.getField(taken, "reportVersion");
+                    Assert.assertEquals(expectedQueuedMaxVer.remove(takenBe), Long.valueOf(takenVer));
+                }
+            }
+            Assert.assertTrue("Orphan keys remained for seed=" + seed, expectedQueuedMaxVer.isEmpty());
+            Assert.assertEquals(0, (int) Deencapsulation.invoke(handler, "getTotalQueueSize"));
+        }
+    }
+
+    @Test
+    public void testPropertyParallelChunkAggregationMatchesSerialOracleAcross30Seeds() {
+        boolean originalDisableCheck = Config.disable_storage_medium_check;
+        Config.disable_storage_medium_check = false;
+        try {
+            for (long seed = 1; seed <= 30; seed++) {
+                Random rng = new Random(seed * 0xBF58476D1CE4E5B9L);
+                TabletInvertedIndex invertedIndex = new TabletInvertedIndex();
+                long backendId = 70000L + seed;
+                long dbId = 10L;
+                long tableId = 20L;
+                long indexId = 40L;
+                long[] partitions = new long[] {301L, 302L, 303L};
+                int totalTablets = 550 + rng.nextInt(400); // > 500 to force multi-chunk parallel execution
+
+                Map<Long, TTablet> backendTablets = Maps.newHashMapWithExpectedSize(totalTablets);
+                Set<Long> oracleFound = new HashSet<>();
+                Set<Long> oracleDeleted = new HashSet<>();
+                Set<Long> oracleMigratedToHdd = new HashSet<>();
+                for (int i = 0; i < totalTablets; i++) {
+                    long tabletId = seed * 100_000L + i;
+                    long replicaId = seed * 200_000L + i;
+                    long partId = partitions[rng.nextInt(partitions.length)];
+                    invertedIndex.addTablet(tabletId,
+                            new TabletMeta(dbId, tableId, partId, indexId, 1, TStorageMedium.SSD));
+                    invertedIndex.addReplica(tabletId,
+                            new Replica(replicaId, backendId, 1L, 1, 0L, 0L, 0L, ReplicaState.NORMAL, -1L, 1L));
+                    if (rng.nextInt(7) == 0) {
+                        oracleDeleted.add(tabletId);
+                        continue;
+                    }
+                    oracleFound.add(tabletId);
+                    TTabletInfo info = new TTabletInfo();
+                    info.setTabletId(tabletId);
+                    info.setSchemaHash(1);
+                    info.setVersion(1L);
+                    info.setTotalVersionCount(1L);
+                    info.setReplicaId(replicaId);
+                    info.setPartitionId(partId);
+                    info.setUsed(true);
+                    info.setIsInMemory(false);
+                    if (rng.nextInt(4) == 0) {
+                        info.setStorageMedium(TStorageMedium.SSD);
+                        oracleMigratedToHdd.add(tabletId);
+                    } else {
+                        info.setStorageMedium(TStorageMedium.HDD);
+                    }
+                    TTablet t = new TTablet();
+                    t.setTabletInfos(Collections.singletonList(info));
+                    backendTablets.put(tabletId, t);
+                }
+
+                Map<Long, PartitionInfoCollector.PartitionCollectInfo> collectInfos = new HashMap<>();
+                Map<Long, Long> bePartVersions = new HashMap<>();
+                Map<Long, TStorageMedium> mediumMap = new HashMap<>();
+                for (long p : partitions) {
+                    collectInfos.put(p, new PartitionInfoCollector.PartitionCollectInfo(9L, false));
+                    bePartVersions.put(p, 2L);
+                    mediumMap.put(p, TStorageMedium.HDD);
+                }
+                invertedIndex.setPartitionCollectInfoMap(ImmutableMap.copyOf(collectInfos));
+
+                ListMultimap<Long, Long> syncMap = LinkedListMultimap.create();
+                ListMultimap<Long, Long> deleteMap = LinkedListMultimap.create();
+                Set<Long> foundSet = Sets.newHashSetWithExpectedSize(backendTablets.size());
+                ListMultimap<TStorageMedium, Long> migrationMap = LinkedListMultimap.create();
+                Map<Long, Long> partVerSync = Maps.newHashMap();
+                invertedIndex.tabletReport(backendId, backendTablets, bePartVersions, mediumMap,
+                        syncMap, deleteMap, foundSet, migrationMap, partVerSync,
+                        Maps.newHashMap(), LinkedHashMultimap.create(), LinkedListMultimap.create(),
+                        Lists.newArrayList(), Lists.newArrayList(), Lists.newArrayList());
+
+                Assert.assertEquals("seed=" + seed, oracleFound, foundSet);
+                Assert.assertEquals("seed=" + seed, oracleDeleted, new HashSet<>(deleteMap.values()));
+                Assert.assertEquals("seed=" + seed, oracleMigratedToHdd,
+                        new HashSet<>(migrationMap.get(TStorageMedium.HDD)));
+                for (long p : partitions) {
+                    Assert.assertEquals(Long.valueOf(9L), partVerSync.get(p));
+                }
+            }
+        } finally {
+            Config.disable_storage_medium_check = originalDisableCheck;
+        }
+    }
+
+    @Test
+    public void testPropertyStorageMediumGenerationFenceLinearizabilityAcross50Seeds() {
+        int originalCacheSec = Config.storage_medium_map_cache_second;
+        boolean originalDisableCheck = Config.disable_storage_medium_check;
+        Config.storage_medium_map_cache_second = 60;
+        Config.disable_storage_medium_check = false;
+        try {
+            Env env = Env.getCurrentEnv();
+            for (long seed = 1; seed <= 50; seed++) {
+                Random rng = new Random(seed * 0x94D049BB133111EBL);
+                env.invalidateStorageMediumMapCache();
+                long currentGen = env.getStorageMediumCacheGeneration();
+                TStorageMedium trueMedium = TStorageMedium.SSD;
+                long pendingScanGen = -1;
+                TStorageMedium pendingScanMedium = null;
+
+                for (int step = 0; step < 40; step++) {
+                    int op = rng.nextInt(3);
+                    if (op == 0) {
+                        // ALTER flips storage medium and invalidates cache
+                        trueMedium = trueMedium == TStorageMedium.SSD ? TStorageMedium.HDD : TStorageMedium.SSD;
+                        env.invalidateStorageMediumMapCache();
+                        currentGen = env.getStorageMediumCacheGeneration();
+                    } else if (op == 1 && pendingScanGen < 0) {
+                        // Start collector scan capturing snapshot at currentGen
+                        pendingScanGen = currentGen;
+                        pendingScanMedium = trueMedium;
+                    } else if (pendingScanGen >= 0) {
+                        // Finish collector publish
+                        Map<Long, TStorageMedium> snap = new HashMap<>();
+                        snap.put(9100L, pendingScanMedium);
+                        env.publishStorageMediumMapFromCollector(
+                                pendingScanGen, snap, Collections.emptyMap(), System.currentTimeMillis());
+                        Object cache = Deencapsulation.getField(env, "storageMediumMapCache");
+                        if (pendingScanGen < currentGen) {
+                            // Stale collector scan must NEVER publish stale value over a newer ALTER.
+                            if (cache != null) {
+                                Map<Long, TStorageMedium> cachedMap = Deencapsulation.getField(cache, "map");
+                                Assert.assertEquals("Stale overwrite at seed=" + seed + " step=" + step,
+                                        trueMedium, cachedMap.get(9100L));
+                            }
+                        } else {
+                            Assert.assertNotNull(cache);
+                            Map<Long, TStorageMedium> cachedMap = Deencapsulation.getField(cache, "map");
+                            Assert.assertEquals(trueMedium, cachedMap.get(9100L));
+                        }
+                        pendingScanGen = -1;
+                        pendingScanMedium = null;
+                    }
+                }
+            }
         } finally {
             Config.storage_medium_map_cache_second = originalCacheSec;
             Config.disable_storage_medium_check = originalDisableCheck;

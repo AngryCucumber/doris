@@ -92,8 +92,6 @@ public final class LicenseClock {
                 throw new IllegalArgumentException("Invalid clock tolerances");
             }
             this.rollbackToleranceMillis = rollbackToleranceMillis;
-            // The startup tolerance bounds how much downtime a wall clock reset to the pre-shutdown value can
-            // skip; it never grows with the in-process tolerance.
             this.startupToleranceMillis = Math.min(startupToleranceMillis, MAX_STARTUP_TOLERANCE_MILLIS);
             this.settlingMillis = Math.min(settlingMillis, MAX_SETTLING_MILLIS);
         }
@@ -473,9 +471,7 @@ public final class LicenseClock {
         }
         if (committed.clockEpoch > old.facts.clockEpoch) {
             // A repair resets the baseline; its corrected time is confirmed by construction.
-            pending = null;
-            pendingGeneration++;
-            peerVerdict = PeerVerdict.UNKNOWN;
+            clearPending();
             anchor = freshAnchor(committed, false);
             return true;
         }
@@ -540,9 +536,7 @@ public final class LicenseClock {
             // Not ahead, or ahead by jitter only: nothing to confirm. A candidate is discarded when taken back.
             boolean discarded = pending != null;
             if (discarded) {
-                pending = null;
-                pendingGeneration++;
-                peerVerdict = PeerVerdict.UNKNOWN;
+                clearPending();
             }
             current.admissionOffsetMillis.set(confirmed);
             return discarded ? Event.FORWARD_DISCARDED : Event.NONE;
@@ -559,9 +553,7 @@ public final class LicenseClock {
         pending.candidateOffsetMillis = Math.min(pending.candidateOffsetMillis, wallOffset);
         if (pending.candidateOffsetMillis - confirmed < MIN_FORWARD_MILLIS) {
             // What held throughout is nothing: the correction was taken back.
-            pending = null;
-            pendingGeneration++;
-            peerVerdict = PeerVerdict.UNKNOWN;
+            clearPending();
             current.admissionOffsetMillis.set(confirmed);
             return Event.FORWARD_DISCARDED;
         }
@@ -572,24 +564,23 @@ public final class LicenseClock {
         if (!master) {
             return Event.NONE;
         }
-        long ageNanos = monotonic - pending.sinceNanos;
-        boolean due;
-        if (pending.startup) {
-            due = ageNanos >= TimeUnit.MILLISECONDS.toNanos(settings.settlingMillis);
-        } else {
-            boolean small = pending.candidateOffsetMillis - confirmed <= settings.rollbackToleranceMillis;
-            long waitMillis = small ? CONFIRM_SMALL_FORWARD_MILLIS : ACCEPT_FORWARD_MILLIS;
-            due = ageNanos >= TimeUnit.MILLISECONDS.toNanos(waitMillis);
-        }
+        long waitMillis = pending.startup ? settings.settlingMillis
+                : pending.candidateOffsetMillis - confirmed <= settings.rollbackToleranceMillis
+                        ? CONFIRM_SMALL_FORWARD_MILLIS : ACCEPT_FORWARD_MILLIS;
+        boolean due = monotonic - pending.sinceNanos >= TimeUnit.MILLISECONDS.toNanos(waitMillis);
         PeerVerdict verdict = peerVerdict;
         if (verdict == PeerVerdict.AGREE || (due && verdict != PeerVerdict.OUTLIER)) {
             confirm(current, pending.candidateOffsetMillis);
-            pending = null;
-            pendingGeneration++;
-            peerVerdict = PeerVerdict.UNKNOWN;
+            clearPending();
             return Event.FORWARD_CONFIRMED;
         }
         return Event.NONE;
+    }
+
+    private void clearPending() {
+        pending = null;
+        pendingGeneration++;
+        peerVerdict = PeerVerdict.UNKNOWN;
     }
 
     /** Administrator confirmation of the pending forward correction; returns the confirmed advance in millis. */
@@ -600,9 +591,7 @@ public final class LicenseClock {
         }
         long before = current.confirmedOffsetMillis.get();
         long after = confirm(current, pending.candidateOffsetMillis);
-        pending = null;
-        pendingGeneration++;
-        peerVerdict = PeerVerdict.UNKNOWN;
+        clearPending();
         return Math.max(0, after - before);
     }
 

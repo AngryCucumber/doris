@@ -218,6 +218,50 @@ class LicenseEnvPersistenceTest {
     }
 
     @Test
+    void propertyExhaustiveImageGateStateMatrixPreservesAllSafetyInvariants() throws Exception {
+        String previousMode = Config.massdb_license_image_gate_mode;
+        try {
+            String[] modes = new String[] {"auto", "header", "legacy", "invalid-mode"};
+            for (boolean hasFacts : new boolean[] {false, true}) {
+                for (String loadedKind : new String[] {"NONE", "LEGACY_141", "HEADER_V1"}) {
+                    if (!hasFacts && !"NONE".equals(loadedKind)) {
+                        continue;
+                    }
+                    for (String mode : modes) {
+                        Config.massdb_license_image_gate_mode = mode;
+                        Env env = new Env(true);
+                        if ("LEGACY_141".equals(loadedKind)) {
+                            MetaReader.read(image(FeMetaVersion.VERSION_MASSDB_LICENSE_V1,
+                                    imageModule(initial()), true), env);
+                        } else if ("HEADER_V1".equals(loadedKind)) {
+                            MetaReader.read(image(FeConstants.meta_version,
+                                    MetaJsonHeader.MASSDB_LICENSE_FORMAT_V1, imageModule(initial()), true), env);
+                        } else if (hasFacts) {
+                            env.getLicenseManager().replay(initial());
+                        }
+
+                        Env.LicenseImageGate gate = env.resolveLicenseImageGate();
+                        int cor1Version = imageVersion(env);
+                        if (!hasFacts) {
+                            Assertions.assertEquals(Env.LicenseImageGate.NONE, gate);
+                            Assertions.assertEquals(FeConstants.meta_version, cor1Version);
+                        } else if ("legacy".equals(mode) || "invalid-mode".equals(mode)) {
+                            Assertions.assertEquals(Env.LicenseImageGate.LEGACY_VERSION_141, gate);
+                            Assertions.assertEquals(FeMetaVersion.VERSION_MASSDB_LICENSE_V1, cor1Version);
+                        } else {
+                            // auto (standalone Env, no legacy peers) and header both emit HEADER_V1 & meta_version 140
+                            Assertions.assertEquals(Env.LicenseImageGate.HEADER_V1, gate);
+                            Assertions.assertEquals(FeConstants.meta_version, cor1Version);
+                        }
+                    }
+                }
+            }
+        } finally {
+            Config.massdb_license_image_gate_mode = previousMode;
+        }
+    }
+
+    @Test
     void unknownHigherImageVersionKeepsTheExistingRecoveryError() throws Exception {
         File file = image(FeMetaVersion.VERSION_MASSDB_LICENSE_V1 + 1, null, false);
         Assertions.assertThrows(IOException.class, () -> MetaReader.read(file, new Env(true)));

@@ -28,7 +28,6 @@ import org.apache.doris.qe.StmtExecutor;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -167,27 +166,12 @@ public final class LicenseCommand extends ShowCommand implements NeedAuditEncryp
 
     /** No automatic resubmission after a forwarding failure with an unknown commit outcome. */
     public LicenseSqlException forwardingUnknown() {
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("reason", "LICENSE_SUBMISSION_UNKNOWN");
-        body.put("message", "Master response unavailable; query the receipt before resubmitting");
-        body.put("retryable", true);
-        body.put("submission_status", "UNKNOWN");
-        if (action == Action.IMPORT || action == Action.VALIDATE) {
-            try {
-                body.put("fingerprint", LicenseVerifier.fingerprint(payload));
-            } catch (LicenseException exception) {
-                // An invalid or oversized candidate has no trustworthy confirmation identifier.
-            }
-        } else if (action == Action.IMPORT_RECEIPT && LicenseText.isHex64(payload)) {
-            body.put("fingerprint", payload);
-        } else if (action == Action.CLOCK_REPAIR) {
-            String repairId = LicenseConfirmationIds.repairIdHint(payload);
-            if (repairId != null) {
-                body.put("repair_id", repairId);
-            }
-        } else if (action == Action.CLOCK_REPAIR_RECEIPT && LicenseCodec.isCanonicalUuid(payload)) {
-            body.put("repair_id", payload);
-        }
+        Map<String, Object> body = LicenseCodec.orderedMap(
+                "reason", "LICENSE_SUBMISSION_UNKNOWN",
+                "message", "Master response unavailable; query the receipt before resubmitting",
+                "retryable", true,
+                "submission_status", "UNKNOWN");
+        LicenseConfirmationIds.attachUnknownHint(body, action, payload, true);
         body.put("committed_version", null);
         body.put("applied_version", Env.getCurrentEnv().getLicenseManager().getAppliedVersion());
         return new LicenseSqlException(6203, body);

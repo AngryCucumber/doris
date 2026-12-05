@@ -183,24 +183,20 @@ public final class LicenseFeCompatibility {
     }
 
     public static Map<String, Object> localCapability(Env env, String trustDigest) {
-        Map<String, Object> result = new LinkedHashMap<>();
-        result.put("schema_version", 1);
-        result.put("format_version", 1);
-        result.put("image_header_gate", IMAGE_HEADER_GATE_VERSION);
-        result.put("module", "massdbLicenseV1");
-        result.put("journal_opcodes", OPCODES);
-        result.put("fe_node_name", env.getNodeName());
-        result.put("fe_host", env.getSelfNode() == null ? null : env.getSelfNode().getHost());
-        result.put("edit_log_port", env.getSelfNode() == null ? 0 : env.getSelfNode().getPort());
-        result.put("process_uuid", ExecuteEnv.getInstance().getProcessUUID());
-        // Retained for earlier FEs and diagnostics; the package is no longer hashed or compared.
-        result.put("package_sha256", null);
-        result.put("trust_sha256", trustDigest);
-        result.put("trust_ready", trustDigest != null);
-        // For the master's peer clock check; earlier FEs do not report it and count as unavailable.
-        // The license time source, as the peer clock check below; it is the OS clock outside the clock drills.
-        result.put("wall_time_millis", LicenseClock.SYSTEM.wallTimeMillis());
-        return Collections.unmodifiableMap(result);
+        return LicenseCodec.unmodifiableOrderedMap(
+                "schema_version", 1,
+                "format_version", 1,
+                "image_header_gate", IMAGE_HEADER_GATE_VERSION,
+                "module", "massdbLicenseV1",
+                "journal_opcodes", OPCODES,
+                "fe_node_name", env.getNodeName(),
+                "fe_host", env.getSelfNode() == null ? null : env.getSelfNode().getHost(),
+                "edit_log_port", env.getSelfNode() == null ? 0 : env.getSelfNode().getPort(),
+                "process_uuid", ExecuteEnv.getInstance().getProcessUUID(),
+                "package_sha256", null,
+                "trust_sha256", trustDigest,
+                "trust_ready", trustDigest != null,
+                "wall_time_millis", LicenseClock.SYSTEM.wallTimeMillis());
     }
 
     /**
@@ -349,72 +345,10 @@ public final class LicenseFeCompatibility {
     }
 
     static boolean allPeersSupportImageHeaderGate(Env env, DiagnosticLimiter diagnostics) {
-        if (env == null) {
+        if (env == null || env.getFrontends(null).isEmpty()) {
             return true;
         }
-        List<Frontend> frontends = env.getFrontends(null);
-        if (frontends.isEmpty()) {
-            return true;
-        }
-        if (env.getNodeName() == null) {
-            return reject(env, null, "IMAGE_HEADER_GATE_LOCAL_IDENTITY_UNAVAILABLE", "fe_node_name", 0, diagnostics);
-        }
-        List<String> before = frontendIdentities(frontends);
-        Map<String, Integer> ports;
-        try {
-            ports = managementPorts(Config.massdb_license_fe_management_ports);
-        } catch (IOException e) {
-            return reject(env, null, "MANAGEMENT_PORTS_INVALID", "massdb_license_fe_management_ports", 0, diagnostics);
-        }
-        List<Frontend> remote = new ArrayList<>();
-        boolean foundSelf = false;
-        for (Frontend frontend : frontends) {
-            if (frontend.getNodeName().equals(env.getNodeName())) {
-                foundSelf = true;
-            } else {
-                remote.add(frontend);
-            }
-        }
-        if (!foundSelf) {
-            return reject(env, null, "IMAGE_HEADER_GATE_SELF_NOT_REGISTERED", "membership", 0, diagnostics);
-        }
-        List<Frontend> unknownMembers = new ArrayList<>();
-        for (InetSocketAddress member : unregisteredGroupMembers(env, frontends)) {
-            unknownMembers.add(new Frontend(FrontendNodeType.UNKNOWN, "replication-group-member",
-                    member.getHostString(), member.getPort()));
-        }
-        if (remote.isEmpty() && unknownMembers.isEmpty()) {
-            return before.equals(frontendIdentities(env.getFrontends(null)));
-        }
-        long deadline = System.nanoTime() + PROBE_BUDGET_NANOS;
-        for (ProbeOutcome outcome : probePeers(remote, env.getToken(), deadline, ports)) {
-            if (outcome.error != null) {
-                return rejectProbeError(env, outcome.frontend, outcome.error, diagnostics);
-            }
-            String mismatch = moduleMismatchField(outcome.capability, outcome.frontend);
-            if (mismatch != null) {
-                return reject(env, outcome.frontend, "IMAGE_HEADER_GATE_UNSUPPORTED", mismatch, 0, diagnostics);
-            }
-            if (!supportsImageHeaderGate(outcome.capability)) {
-                return reject(env, outcome.frontend, "IMAGE_HEADER_GATE_UNSUPPORTED",
-                        "image_header_gate", 0, diagnostics);
-            }
-        }
-        for (ProbeOutcome outcome : probePeers(unknownMembers, env.getToken(), deadline, ports)) {
-            if (outcome.error != null) {
-                return rejectProbeError(env, outcome.frontend, outcome.error, diagnostics);
-            }
-            String mismatch = moduleMismatchField(outcome.capability, outcome.frontend);
-            if (mismatch != null) {
-                return reject(env, outcome.frontend, "IMAGE_HEADER_GATE_UNSUPPORTED", mismatch, 0, diagnostics);
-            }
-            if (!supportsImageHeaderGate(outcome.capability)) {
-                return reject(env, outcome.frontend, "IMAGE_HEADER_GATE_UNSUPPORTED",
-                        "image_header_gate", 0, diagnostics);
-            }
-        }
-        return before.equals(frontendIdentities(env.getFrontends(null)))
-                || reject(env, null, "MEMBERSHIP_CHANGED", "membership", 0, diagnostics);
+        return verifyClusterPeers(env, null, diagnostics, true);
     }
 
     static boolean supportsImageHeaderGate(JsonNode capability) {
@@ -426,14 +360,20 @@ public final class LicenseFeCompatibility {
     }
 
     static boolean checkAll(Env env, Map<String, Object> local, DiagnosticLimiter diagnostics) {
+        return verifyClusterPeers(env, local, diagnostics, false);
+    }
+
+    private static boolean verifyClusterPeers(Env env, Map<String, Object> local, DiagnosticLimiter diagnostics,
+            boolean headerGateOnly) {
         if (env.getNodeName() == null) {
-            return reject(env, null, "LOCAL_IDENTITY_UNAVAILABLE", "fe_node_name", 0, diagnostics);
+            return reject(env, null, headerGateOnly ? "IMAGE_HEADER_GATE_LOCAL_IDENTITY_UNAVAILABLE"
+                    : "LOCAL_IDENTITY_UNAVAILABLE", "fe_node_name", 0, diagnostics);
         }
         List<Frontend> frontends = env.getFrontends(null);
-        List<String> before = frontendIdentities(frontends);
         if (frontends.isEmpty()) {
-            return reject(env, null, "EMPTY_MEMBERSHIP", "membership", 0, diagnostics);
+            return headerGateOnly || reject(env, null, "EMPTY_MEMBERSHIP", "membership", 0, diagnostics);
         }
+        List<String> before = frontendIdentities(frontends);
         Map<String, Integer> ports;
         try {
             ports = managementPorts(Config.massdb_license_fe_management_ports);
@@ -447,44 +387,61 @@ public final class LicenseFeCompatibility {
             hostCounts.merge(frontend.getHost(), 1, Integer::sum);
             if (frontend.getNodeName().equals(env.getNodeName())) {
                 foundSelf = true;
-                String mismatch = mismatchField(JSON.valueToTree(local), frontend, local, false);
-                if (mismatch != null) {
-                    return reject(env, frontend, "CAPABILITY_MISMATCH", mismatch, 0, diagnostics);
+                if (!headerGateOnly) {
+                    String mismatch = mismatchField(JSON.valueToTree(local), frontend, local, false);
+                    if (mismatch != null) {
+                        return reject(env, frontend, "CAPABILITY_MISMATCH", mismatch, 0, diagnostics);
+                    }
                 }
             } else {
                 remote.add(frontend);
             }
         }
         if (!foundSelf) {
-            return reject(env, null, "SELF_NOT_REGISTERED", "membership", 0, diagnostics);
-        }
-        long deadline = System.nanoTime() + PROBE_BUDGET_NANOS;
-        for (ProbeOutcome outcome : probePeers(remote, env.getToken(), deadline, ports)) {
-            if (outcome.error != null) {
-                return rejectProbeError(env, outcome.frontend, outcome.error, diagnostics);
-            }
-            boolean reliableHeartbeat = hostCounts.get(outcome.frontend.getHost()) == 1;
-            String mismatch = mismatchField(outcome.capability, outcome.frontend, local, reliableHeartbeat);
-            if (mismatch != null) {
-                return reject(env, outcome.frontend, "CAPABILITY_MISMATCH", mismatch, 0, diagnostics);
-            }
+            return reject(env, null, headerGateOnly ? "IMAGE_HEADER_GATE_SELF_NOT_REGISTERED" : "SELF_NOT_REGISTERED",
+                    "membership", 0, diagnostics);
         }
         List<Frontend> unknownMembers = new ArrayList<>();
         for (InetSocketAddress member : unregisteredGroupMembers(env, frontends)) {
             unknownMembers.add(new Frontend(FrontendNodeType.UNKNOWN, "replication-group-member",
                     member.getHostString(), member.getPort()));
         }
+        if (headerGateOnly && remote.isEmpty() && unknownMembers.isEmpty()) {
+            return before.equals(frontendIdentities(env.getFrontends(null)));
+        }
+        long deadline = System.nanoTime() + PROBE_BUDGET_NANOS;
+        String failReason = headerGateOnly ? "IMAGE_HEADER_GATE_UNSUPPORTED" : "CAPABILITY_MISMATCH";
+        for (ProbeOutcome outcome : probePeers(remote, env.getToken(), deadline, ports)) {
+            if (outcome.error != null) {
+                return rejectProbeError(env, outcome.frontend, outcome.error, diagnostics);
+            }
+            String mismatch = headerGateOnly ? headerGateMismatch(outcome.capability, outcome.frontend)
+                    : mismatchField(outcome.capability, outcome.frontend, local,
+                            hostCounts.get(outcome.frontend.getHost()) == 1);
+            if (mismatch != null) {
+                return reject(env, outcome.frontend, failReason, mismatch, 0, diagnostics);
+            }
+        }
         for (ProbeOutcome outcome : probePeers(unknownMembers, env.getToken(), deadline, ports)) {
             if (outcome.error != null) {
                 return rejectProbeError(env, outcome.frontend, outcome.error, diagnostics);
             }
-            String mismatch = moduleMismatchField(outcome.capability, outcome.frontend);
+            String mismatch = headerGateOnly ? headerGateMismatch(outcome.capability, outcome.frontend)
+                    : moduleMismatchField(outcome.capability, outcome.frontend);
             if (mismatch != null) {
-                return reject(env, outcome.frontend, "CAPABILITY_MISMATCH", mismatch, 0, diagnostics);
+                return reject(env, outcome.frontend, failReason, mismatch, 0, diagnostics);
             }
         }
         return before.equals(frontendIdentities(env.getFrontends(null)))
                 || reject(env, null, "MEMBERSHIP_CHANGED", "membership", 0, diagnostics);
+    }
+
+    private static String headerGateMismatch(JsonNode capability, Frontend frontend) {
+        String mismatch = moduleMismatchField(capability, frontend);
+        if (mismatch != null) {
+            return mismatch;
+        }
+        return supportsImageHeaderGate(capability) ? null : "image_header_gate";
     }
 
     private static boolean rejectProbeError(Env env, Frontend frontend, Throwable error,
@@ -607,8 +564,7 @@ public final class LicenseFeCompatibility {
         StringBuilder safe = new StringBuilder(Math.min(value.length(), 128));
         for (int i = 0; i < value.length() && i < 128; i++) {
             char c = value.charAt(i);
-            safe.append(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
-                    || c == '_' || c == '-' || c == '.' || c == ':' || c == '%' ? c : '_');
+            safe.append(LicenseCodec.isHostChar(c) ? c : '_');
         }
         return safe.toString();
     }
@@ -661,8 +617,7 @@ public final class LicenseFeCompatibility {
                         || !identity.equals(NetUtils.getHostPortInAccessibleFormat(host, address.getPort()))) {
                     throw new IllegalArgumentException();
                 }
-                String value = entry.substring(separator + 1).trim();
-                int port = parseBoundedPort(value);
+                int port = LicenseText.parsePort(entry.substring(separator + 1).trim());
                 if (port < 1 || ports.put(identity, port) != null) {
                     throw new IllegalArgumentException();
                 }
@@ -675,27 +630,11 @@ public final class LicenseFeCompatibility {
 
     private static boolean isHostChars(String host) {
         for (int i = 0; i < host.length(); i++) {
-            char c = host.charAt(i);
-            if (!(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9')
-                    && c != '_' && c != '.' && c != ':' && c != '%' && c != '-') {
+            if (!LicenseCodec.isHostChar(host.charAt(i))) {
                 return false;
             }
         }
         return true;
-    }
-
-    private static int parseBoundedPort(String value) {
-        if (value.isEmpty() || value.length() > 5) {
-            return -1;
-        }
-        for (int i = 0; i < value.length(); i++) {
-            char c = value.charAt(i);
-            if (c < '0' || c > '9') {
-                return -1;
-            }
-        }
-        int port = Integer.parseInt(value);
-        return port >= 1 && port <= 65535 ? port : -1;
     }
 
     public static int managementPort(Frontend frontend, int defaultPort) throws IOException {

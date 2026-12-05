@@ -5147,11 +5147,16 @@ public class Env {
         if (Config.disable_storage_medium_check || Config.storage_medium_map_cache_second <= 0) {
             return;
         }
-        applyExpiredStorageMediumTransitions(storageMediumMap, changedPartitionsMap, currentTimeMs);
+        boolean mutated = applyExpiredStorageMediumTransitions(
+                storageMediumMap, changedPartitionsMap, currentTimeMs);
         Map<Long, TStorageMedium> immutableMap = Collections.unmodifiableMap(storageMediumMap);
         synchronized (storageMediumMapBuildLock) {
             if (storageMediumCacheGeneration.get() == expectedGeneration) {
                 storageMediumMapCache = new StorageMediumMapCache(immutableMap, System.nanoTime());
+            } else if (mutated) {
+                // Expired SSD->HDD transitions occurred while a concurrent ALTER bumped generation;
+                // invalidate any cache built before our writeLock so stale SSD cannot linger until TTL.
+                invalidateStorageMediumMapCache();
             }
         }
     }
@@ -5160,7 +5165,7 @@ public class Env {
         long cacheValidSec = Config.storage_medium_map_cache_second;
         if (cacheValidSec <= 0) {
             storageMediumMapCache = null;
-            return Collections.unmodifiableMap(buildPartitionIdToStorageMediumMap());
+            return Collections.unmodifiableMap(buildPartitionIdToStorageMediumMap(null));
         }
         long cacheValidNanos = TimeUnit.SECONDS.toNanos(cacheValidSec);
         StorageMediumMapCache cache = storageMediumMapCache;
@@ -5177,16 +5182,19 @@ public class Env {
             }
 
             long generation = storageMediumCacheGeneration.get();
+            boolean[] mutated = new boolean[1];
             Map<Long, TStorageMedium> storageMediumMap =
-                    Collections.unmodifiableMap(buildPartitionIdToStorageMediumMap());
+                    Collections.unmodifiableMap(buildPartitionIdToStorageMediumMap(mutated));
             if (storageMediumCacheGeneration.get() == generation) {
                 storageMediumMapCache = new StorageMediumMapCache(storageMediumMap, System.nanoTime());
+            } else if (mutated[0]) {
+                invalidateStorageMediumMapCache();
             }
             return storageMediumMap;
         }
     }
 
-    private HashMap<Long, TStorageMedium> buildPartitionIdToStorageMediumMap() {
+    private HashMap<Long, TStorageMedium> buildPartitionIdToStorageMediumMap(boolean[] mutatedOut) {
         HashMap<Long, TStorageMedium> storageMediumMap = new HashMap<Long, TStorageMedium>();
 
         // record partition which need to change storage medium
@@ -5237,12 +5245,17 @@ public class Env {
             } // end for tables
         } // end for dbs
 
-        applyExpiredStorageMediumTransitions(storageMediumMap, changedPartitionsMap, currentTimeMs);
+        boolean mutated = applyExpiredStorageMediumTransitions(
+                storageMediumMap, changedPartitionsMap, currentTimeMs);
+        if (mutatedOut != null && mutatedOut.length > 0) {
+            mutatedOut[0] = mutated;
+        }
         return storageMediumMap;
     }
 
-    private void applyExpiredStorageMediumTransitions(Map<Long, TStorageMedium> storageMediumMap,
+    private boolean applyExpiredStorageMediumTransitions(Map<Long, TStorageMedium> storageMediumMap,
             Map<Long, Multimap<Long, Long>> changedPartitionsMap, long currentTimeMs) {
+        boolean mutated = false;
         // handle data property changed
         for (Long dbId : changedPartitionsMap.keySet()) {
             Database db = getInternalCatalog().getDbNullable(dbId);
@@ -5286,6 +5299,7 @@ public class Env {
                             DataProperty hddProperty = new DataProperty(TStorageMedium.HDD);
                             partitionInfo.setDataProperty(partition.getId(), hddProperty);
                             storageMediumMap.put(partitionId, TStorageMedium.HDD);
+                            mutated = true;
                             LOG.info("partition[{}-{}-{}] storage medium changed from SSD to HDD. "
                                             + "cooldown time: {}. current time: {}", dbId, tableId, partitionId,
                                     TimeUtils.longToTimeString(dataProperty.getCooldownTimeMs()),
@@ -5307,6 +5321,7 @@ public class Env {
                 }
             } // end for tables
         } // end for dbs
+        return mutated;
     }
 
     public ConsistencyChecker getConsistencyChecker() {

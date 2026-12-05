@@ -2430,6 +2430,34 @@ class LicenseManagerTest {
         Assertions.assertEquals(baselineReads + 2, host.membershipReads.get());
     }
 
+    @Test
+    void promotionAfterFullReplayClearsAbortedPreTermUncertainCommit() throws Exception {
+        start();
+        String cert = certificate(1, 500, 1_000_000_000L);
+        // Simulate an aborted BDBJE commit: journal throws before committing (record not in quorum tail).
+        host.throwAfterWrite = true;
+        int journalSizeBefore = host.records.size();
+        Assertions.assertThrows(LicenseManagementException.class,
+                () -> run(LicenseManager.Action.IMPORT, cert));
+        // Drop the simulated record to model an aborted pre-promotion write absent from quorum replay.
+        while (host.records.size() > journalSizeBefore) {
+            host.records.remove(host.records.size() - 1);
+        }
+        host.throwAfterWrite = false;
+        Assertions.assertEquals(LicenseQueryStatus.LICENSE_NOT_READY, manager.queryStatus());
+
+        // Step down and re-promote after full BDBJE quorum tail replay: aborted uncertainCommit must clear.
+        manager.onNonMaster();
+        manager.onMasterStart(false);
+        awaitBackgroundMaintenance();
+        Assertions.assertNotEquals(LicenseQueryStatus.LICENSE_NOT_READY, manager.queryStatus());
+
+        // Subsequent import succeeds cleanly without JVM restart.
+        LicenseManagementResult result = run(LicenseManager.Action.IMPORT, cert);
+        Assertions.assertEquals(200, result.getHttpStatus());
+        Assertions.assertEquals(LicenseQueryStatus.VALID, manager.queryStatus());
+    }
+
     private void start() throws Exception {
         manager.onMasterStart(true);
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);

@@ -308,32 +308,33 @@ def parse_repair(data, expected_kid):
                       MAX_REPAIR_BYTES)
 
 
+_PEM_ERROR = "Expected an unencrypted PKCS8 private key or SPKI public key"
+_KEY_ERROR = "The supplied key is not an Ed25519 key"
+_FCHMOD_IGNORED = (errno.EPERM, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP))
+
+
 def _normalize_pem_der(material, private=False):
     """Normalize CRLF PEM line endings and strictly extract DER bytes from a single PEM block."""
     marker = b"PRIVATE KEY" if private else b"PUBLIC KEY"
     try:
         material.decode("ascii")
     except UnicodeError:
-        raise IssuerError("Expected an unencrypted PKCS8 private key or SPKI public key") from None
+        raise IssuerError(_PEM_ERROR) from None
     normalized = material.replace(b"\r\n", b"\n")
     if b"\r" in normalized:
-        raise IssuerError("Expected an unencrypted PKCS8 private key or SPKI public key")
-    begin_line = b"-----BEGIN " + marker + b"-----"
-    end_line = b"-----END " + marker + b"-----"
+        raise IssuerError(_PEM_ERROR)
     lines = normalized.split(b"\n")
     while lines and lines[-1] == b"":
         lines.pop()
-    if len(lines) < 3 or lines[0] != begin_line or lines[-1] != end_line:
-        raise IssuerError("Expected an unencrypted PKCS8 private key or SPKI public key")
-    body_lines = lines[1:-1]
-    if any(not line or b"-----" in line for line in body_lines):
-        raise IssuerError("Expected an unencrypted PKCS8 private key or SPKI public key")
+    if (len(lines) < 3 or lines[0] != b"-----BEGIN " + marker + b"-----"
+            or lines[-1] != b"-----END " + marker + b"-----"
+            or any(not line or b"-----" in line for line in lines[1:-1])):
+        raise IssuerError(_PEM_ERROR)
     try:
-        der = base64.b64decode(b"".join(body_lines), validate=True)
+        der = base64.b64decode(b"".join(lines[1:-1]), validate=True)
     except (ValueError, binascii.Error):
-        raise IssuerError("Expected an unencrypted PKCS8 private key or SPKI public key") from None
-    clean_pem = b"\n".join(lines) + b"\n"
-    return clean_pem, der
+        raise IssuerError(_PEM_ERROR) from None
+    return b"\n".join(lines) + b"\n", der
 
 
 def _is_standard_ed25519_pkcs8(der):
@@ -351,47 +352,41 @@ class CryptographyBackend:
         if not _HAS_CRYPTOGRAPHY:
             raise IssuerError("Python cryptography library is not available")
 
-    def generate_keypair(self):
-        private_key = _crypto_ed25519.Ed25519PrivateKey.generate()
-        private_pem = private_key.private_bytes(
-            encoding=_crypto_serialization.Encoding.PEM,
-            format=_crypto_serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=_crypto_serialization.NoEncryption(),
-        )
-        public_pem = private_key.public_key().public_bytes(
-            encoding=_crypto_serialization.Encoding.PEM,
-            format=_crypto_serialization.PublicFormat.SubjectPublicKeyInfo,
-        )
-        return private_pem, public_pem
-
-    def public_spki_der(self, source):
+    def _load_public(self, source):
         clean_pem, der = _normalize_pem_der(read_bounded(source, 16384), private=False)
         try:
             key = _crypto_serialization.load_pem_public_key(clean_pem)
         except Exception:
-            raise IssuerError("The supplied key is not an Ed25519 key") from None
+            raise IssuerError(_KEY_ERROR) from None
         if not isinstance(key, _crypto_ed25519.Ed25519PublicKey) or not _is_ed25519_spki(der):
-            raise IssuerError("The supplied key is not an Ed25519 key")
-        return der
+            raise IssuerError(_KEY_ERROR)
+        return key, der
+
+    def generate_keypair(self):
+        private_key = _crypto_ed25519.Ed25519PrivateKey.generate()
+        return (
+            private_key.private_bytes(_crypto_serialization.Encoding.PEM,
+                                      _crypto_serialization.PrivateFormat.PKCS8,
+                                      _crypto_serialization.NoEncryption()),
+            private_key.public_key().public_bytes(_crypto_serialization.Encoding.PEM,
+                                                  _crypto_serialization.PublicFormat.SubjectPublicKeyInfo),
+        )
+
+    def public_spki_der(self, source):
+        return self._load_public(source)[1]
 
     def sign_bytes(self, private_key_path, signing_input):
         clean_pem, _der = _normalize_pem_der(read_bounded(private_key_path, 16384), private=True)
         try:
             key = _crypto_serialization.load_pem_private_key(clean_pem, password=None)
         except Exception:
-            raise IssuerError("Expected an unencrypted PKCS8 private key or SPKI public key") from None
+            raise IssuerError(_PEM_ERROR) from None
         if not isinstance(key, _crypto_ed25519.Ed25519PrivateKey):
-            raise IssuerError("The supplied key is not an Ed25519 key")
+            raise IssuerError(_KEY_ERROR)
         return key.sign(signing_input)
 
     def verify_bytes(self, public_key_path, signing_input, signature):
-        clean_pem, der = _normalize_pem_der(read_bounded(public_key_path, 16384), private=False)
-        try:
-            key = _crypto_serialization.load_pem_public_key(clean_pem)
-        except Exception:
-            raise IssuerError("The supplied key is not an Ed25519 key") from None
-        if not isinstance(key, _crypto_ed25519.Ed25519PublicKey) or not _is_ed25519_spki(der):
-            raise IssuerError("The supplied key is not an Ed25519 key")
+        key, _der = self._load_public(public_key_path)
         try:
             key.verify(signature, signing_input)
         except _CryptoInvalidSignature:
@@ -471,21 +466,25 @@ def _check_outputs(paths):
         raise IssuerError("An output already exists; no existing file will be overwritten")
 
 
+def _write_fd_synced(descriptor, data, mode):
+    with os.fdopen(descriptor, "wb") as stream:
+        try:
+            os.fchmod(stream.fileno(), mode)
+        except OSError as exc:
+            if exc.errno not in _FCHMOD_IGNORED:
+                raise
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+        return os.fstat(stream.fileno())
+
+
 def _write_exclusive(destination, data, mode):
     """Create destination atomically without hardlinks (compatible with FAT32/exFAT and FUSE)."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(destination, flags, mode)
     try:
-        with os.fdopen(descriptor, "wb") as stream:
-            try:
-                os.fchmod(stream.fileno(), mode)
-            except OSError as exc:
-                if exc.errno not in (errno.EPERM, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
-                    raise
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-            return os.fstat(stream.fileno())
+        return _write_fd_synced(descriptor, data, mode)
     except BaseException:
         try:
             os.unlink(destination)
@@ -504,23 +503,14 @@ def _publish(outputs):
             staged = None
             try:
                 descriptor, staged = tempfile.mkstemp(prefix=".license-", dir=destination.parent)
-                with os.fdopen(descriptor, "wb") as stream:
-                    try:
-                        os.fchmod(stream.fileno(), mode)
-                    except OSError as exc:
-                        if exc.errno not in (errno.EPERM, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
-                            raise
-                    stream.write(data)
-                    stream.flush()
-                    os.fsync(stream.fileno())
+                _write_fd_synced(descriptor, data, mode)
                 try:
                     os.link(staged, destination)
                     published.append((destination, os.stat(staged)))
                 except OSError as exc:
                     if exc.errno not in _HARDLINK_UNSUPPORTED_ERRNOS or os.path.lexists(destination):
                         raise
-                    created_stat = _write_exclusive(destination, data, mode)
-                    published.append((destination, created_stat))
+                    published.append((destination, _write_exclusive(destination, data, mode)))
             finally:
                 if staged is not None:
                     try:
@@ -853,48 +843,41 @@ def main(argv=None):
     signing = commands.add_parser("sign", help="Sign validated claims from a UTF-8 JSON file")
     signing.add_argument("--claims", required=True)
     _add_signing_arguments(signing)
-    signing.add_argument("--previous", help="Previous certificate for authenticated renewal preflight")
-    signing.add_argument("--previous-public-key")
-    signing.add_argument("--previous-kid")
-    signing.add_argument("--at", type=_epoch_argument, help="Preflight time as UTC integer epoch seconds")
+    for flag in ("--previous", "--previous-public-key", "--previous-kid"):
+        signing.add_argument(flag)
+    signing.add_argument("--at", type=_epoch_argument)
     verification = commands.add_parser("verify", help="Verify using an explicitly pinned public key and kid")
     _add_verification_arguments(verification)
-    verification.add_argument("--deployment-id", help="Expected canonical deployment UUID")
+    verification.add_argument("--deployment-id")
     repair_signing = commands.add_parser("repair-sign", help="Sign a dedicated clock repair challenge")
     _add_signing_arguments(repair_signing)
-    repair_signing.add_argument("--challenge", required=True)
-    repair_signing.add_argument("--repair-id", required=True, help="Unique canonical UUID for this authorization")
-    for name in ("issued-at", "not-before", "expires-at"):
-        repair_signing.add_argument("--" + name, required=True, help="Date with explicit Z or UTC offset")
+    for flag in ("--challenge", "--repair-id", "--issued-at", "--not-before", "--expires-at"):
+        repair_signing.add_argument(flag, required=True)
     repair_verification = commands.add_parser("repair-verify", help="Verify a repair certificate and challenge binding")
     _add_verification_arguments(repair_verification)
     repair_verification.add_argument("--challenge", required=True)
     trust = commands.add_parser("export-trust", help="Export an Ed25519 public key in the FE trust manifest format")
-    trust.add_argument("--public-key", required=True)
-    trust.add_argument("--kid", required=True)
+    for flag in ("--public-key", "--kid", "--output"):
+        trust.add_argument(flag, required=True)
     trust.add_argument("--purpose", required=True, choices=("license", "time_repair", "trust"))
-    trust.add_argument("--existing", help="Existing manifest whose public keys will be retained")
-    trust.add_argument("--output", required=True)
+    trust.add_argument("--existing")
     trust_signing = commands.add_parser("trust-sign", help="Sign a trust manifest with the issuer's trust key")
-    trust_signing.add_argument("--manifest", required=True, help="Plain trust manifest (export-trust output)")
+    trust_signing.add_argument("--manifest", required=True)
     _add_signing_arguments(trust_signing)
-    trust_signing.add_argument("--sequence", required=True, type=_positive_argument,
-                               help="Issuer bookkeeping number, higher for each newer manifest")
-    trust_signing.add_argument("--at", type=_epoch_argument, help="issued_at as UTC integer epoch seconds")
+    trust_signing.add_argument("--sequence", required=True, type=_positive_argument)
+    trust_signing.add_argument("--at", type=_epoch_argument)
     trust_verification = commands.add_parser("trust-verify", help="Verify a signed trust manifest with the trust public key")
-    trust_verification.add_argument("--manifest-signed", required=True)
-    trust_verification.add_argument("--public-key", required=True)
-    trust_verification.add_argument("--kid", required=True)
-    conversion = commands.add_parser("date-to-epoch", help="Convert an explicitly zoned date to UTC integer seconds")
-    conversion.add_argument("--date", required=True)
+    for flag in ("--manifest-signed", "--public-key", "--kid"):
+        trust_verification.add_argument(flag, required=True)
+    commands.add_parser("date-to-epoch", help="Convert an explicitly zoned date to UTC integer seconds").add_argument(
+        "--date", required=True)
     preparation = commands.add_parser("prepare-claims", help="Prepare license claims from an actual deployment request")
-    preparation.add_argument("--request", required=True)
-    preparation.add_argument("--output", required=True)
-    for name in ("license-id", "issuer", "customer-id", "edition", "issued-at", "not-before", "expires-at"):
-        preparation.add_argument("--" + name, required=True)
-    for name in ("sequence", "max-fe-nodes", "max-be-nodes"):
-        preparation.add_argument("--" + name, required=True, type=_positive_argument)
-    preparation.add_argument("--feature", action="append", default=[], help="Repeat for each explicitly granted capability")
+    for flag in ("--request", "--output", "--license-id", "--issuer", "--customer-id", "--edition",
+                 "--issued-at", "--not-before", "--expires-at"):
+        preparation.add_argument(flag, required=True)
+    for flag in ("--sequence", "--max-fe-nodes", "--max-be-nodes"):
+        preparation.add_argument(flag, required=True, type=_positive_argument)
+    preparation.add_argument("--feature", action="append", default=[])
     args = parser.parse_args(argv)
     try:
         if args.command == "date-to-epoch":
@@ -905,30 +888,27 @@ def main(argv=None):
                                     args.not_before, args.expires_at, args.feature,
                                     args.max_fe_nodes, args.max_be_nodes)
         else:
-            openssl = _select_backend(args.backend, args.openssl)
-        if args.command == "keygen":
-            result = generate_keys(openssl, args.private_key, args.public_key)
-        elif args.command == "sign":
-            result = sign(openssl, args.claims, args.private_key, args.kid, args.output,
-                          args.previous, args.previous_public_key, args.previous_kid, args.at)
-        elif args.command == "verify":
-            result = verify(openssl, args.certificate, args.public_key, args.kid,
-                            args.at, args.deployment_id)
-        elif args.command == "repair-sign":
-            result = repair_sign(openssl, args.challenge, args.private_key, args.kid, args.output,
-                                 args.repair_id, parse_datetime(args.issued_at),
-                                 parse_datetime(args.not_before), parse_datetime(args.expires_at))
-        elif args.command == "repair-verify":
-            result = repair_verify(openssl, args.certificate, args.public_key, args.kid, args.challenge, args.at)
-        elif args.command == "export-trust":
-            result = export_trust(openssl, args.public_key, args.kid, args.purpose, args.output, args.existing)
-        elif args.command == "trust-sign":
-            result = trust_sign(openssl, args.manifest, args.private_key, args.kid, args.sequence, args.output, args.at)
-        elif args.command == "trust-verify":
-            result = trust_verify(openssl, args.manifest_signed, args.public_key, args.kid)
+            backend = _select_backend(args.backend, args.openssl)
+            dispatch = {
+                "keygen": lambda: generate_keys(backend, args.private_key, args.public_key),
+                "sign": lambda: sign(backend, args.claims, args.private_key, args.kid, args.output,
+                                     args.previous, args.previous_public_key, args.previous_kid, args.at),
+                "verify": lambda: verify(backend, args.certificate, args.public_key, args.kid,
+                                         args.at, args.deployment_id),
+                "repair-sign": lambda: repair_sign(backend, args.challenge, args.private_key, args.kid, args.output,
+                                                   args.repair_id, parse_datetime(args.issued_at),
+                                                   parse_datetime(args.not_before), parse_datetime(args.expires_at)),
+                "repair-verify": lambda: repair_verify(backend, args.certificate, args.public_key, args.kid,
+                                                       args.challenge, args.at),
+                "export-trust": lambda: export_trust(backend, args.public_key, args.kid, args.purpose,
+                                                     args.output, args.existing),
+                "trust-sign": lambda: trust_sign(backend, args.manifest, args.private_key, args.kid,
+                                                 args.sequence, args.output, args.at),
+                "trust-verify": lambda: trust_verify(backend, args.manifest_signed, args.public_key, args.kid),
+            }
+            result = dispatch[args.command]()
         print(json.dumps(result, ensure_ascii=True, sort_keys=True))
         if result.get("changes"):
-            # Facts only: signing succeeded. Confirm them with the customer and with FE validate before import.
             print("License issuer notice: renewal changes " + ", ".join(
                 change["code"] for change in result["changes"]), file=sys.stderr)
         return 0

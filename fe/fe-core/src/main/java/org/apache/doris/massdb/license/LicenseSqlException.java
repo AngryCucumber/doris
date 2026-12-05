@@ -15,7 +15,6 @@ import org.apache.doris.persist.gson.GsonUtils;
 
 import com.google.gson.Gson;
 
-import java.util.LinkedHashMap;
 import java.util.Map;
 
 /** Typed SQL transport adapter: preserve the structured reason through planner wrappers. */
@@ -29,23 +28,11 @@ public final class LicenseSqlException extends UserException {
 
     public LicenseSqlException(int code, Map<String, Object> body) {
         super(JSON.toJson(body));
-        safeMessage = JSON.toJson(body);
-        switch (code) {
-            case 6200:
-                setMysqlErrorCode(ErrorCode.ERR_LICENSE_QUERY_DENIED);
-                break;
-            case 6201:
-                setMysqlErrorCode(ErrorCode.ERR_LICENSE_CANDIDATE_INVALID);
-                break;
-            case 6202:
-                setMysqlErrorCode(ErrorCode.ERR_LICENSE_CONFLICT);
-                break;
-            case 6204:
-                setMysqlErrorCode(ErrorCode.ERR_LICENSE_HISTORY_UNKNOWN);
-                break;
-            default:
-                setMysqlErrorCode(ErrorCode.ERR_LICENSE_NOT_READY);
-        }
+        safeMessage = super.getDetailMessage();
+        setMysqlErrorCode(code == 6200 ? ErrorCode.ERR_LICENSE_QUERY_DENIED
+                : code == 6201 ? ErrorCode.ERR_LICENSE_CANDIDATE_INVALID
+                : code == 6202 ? ErrorCode.ERR_LICENSE_CONFLICT
+                : code == 6204 ? ErrorCode.ERR_LICENSE_HISTORY_UNKNOWN : ErrorCode.ERR_LICENSE_NOT_READY);
     }
 
     @Override
@@ -69,12 +56,10 @@ public final class LicenseSqlException extends UserException {
                 if (code == ErrorCode.ERR_LICENSE_CONFLICT || code == ErrorCode.ERR_LICENSE_NOT_READY) {
                     // Member APIs retain DdlException signatures; planner wrappers must preserve their license code.
                     String reason = ddl.getDetailMessage();
-                    Map<String, Object> body = new LinkedHashMap<>();
-                    body.put("reason", reason);
-                    body.put("message", reason);
-                    body.put("retryable", "LICENSE_NOT_READY".equals(reason)
-                            || "LICENSE_MANAGEMENT_BUSY".equals(reason) || "LICENSE_NOT_LEADER".equals(reason));
-                    return new LicenseSqlException(code.getCode(), body);
+                    boolean retryable = "LICENSE_NOT_READY".equals(reason)
+                            || "LICENSE_MANAGEMENT_BUSY".equals(reason) || "LICENSE_NOT_LEADER".equals(reason);
+                    return new LicenseSqlException(code.getCode(),
+                            LicenseCodec.orderedMap("reason", reason, "message", reason, "retryable", retryable));
                 }
             }
             error = error instanceof NereidsException ? ((NereidsException) error).getException() : error.getCause();

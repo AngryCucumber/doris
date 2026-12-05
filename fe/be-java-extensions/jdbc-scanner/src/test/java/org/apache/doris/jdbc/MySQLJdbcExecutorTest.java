@@ -15,13 +15,16 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.lang.reflect.Proxy;
+import java.math.BigInteger;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class MySQLJdbcExecutorTest {
@@ -71,6 +74,175 @@ public class MySQLJdbcExecutorTest {
         // Cached as unsupported so subsequent connections emit zero extra probe statements.
         Assert.assertFalse(MySQLJdbcExecutor.enableNestedStringJsonEscapeIfSupported(mysqlConn2, key));
         Assert.assertEquals(1, executeCount.get());
+    }
+
+    @Test
+    public void testTransparentReconnectBypassesPerConnectionCache() {
+        AtomicInteger executeCount = new AtomicInteger();
+        List<String> executedSql = new ArrayList<>();
+        Connection physical = mockConnection(null, true, executeCount, executedSql);
+        String reconnectUrl = "jdbc:mysql://127.0.0.1:9030/db?autoReconnect=true";
+        String loadBalanceUrl = "jdbc:mysql:loadbalance://127.0.0.1:9030,127.0.0.2:9030/db";
+
+        Assert.assertTrue(MySQLJdbcExecutor.hasTransparentReconnect(reconnectUrl));
+        Assert.assertTrue(MySQLJdbcExecutor.hasTransparentReconnect(loadBalanceUrl));
+        Assert.assertFalse(MySQLJdbcExecutor.hasTransparentReconnect("jdbc:mysql://127.0.0.1:9030/db"));
+
+        // With autoReconnect=true, every READ re-applies SET SESSION even on the same physical Connection object.
+        Assert.assertTrue(MySQLJdbcExecutor.enableNestedStringJsonEscapeIfSupported(
+                physical, "massdb-reconnect", reconnectUrl));
+        Assert.assertTrue(MySQLJdbcExecutor.enableNestedStringJsonEscapeIfSupported(
+                physical, "massdb-reconnect", reconnectUrl));
+        Assert.assertEquals(2, executeCount.get());
+
+        // Plain MySQL still caches non-support even when autoReconnect=true is configured.
+        AtomicInteger mysqlCount = new AtomicInteger();
+        Connection plainMysql = mockConnection(null, false, mysqlCount, new ArrayList<>());
+        Assert.assertFalse(MySQLJdbcExecutor.enableNestedStringJsonEscapeIfSupported(
+                plainMysql, "plain-mysql-reconnect", reconnectUrl));
+        Assert.assertFalse(MySQLJdbcExecutor.enableNestedStringJsonEscapeIfSupported(
+                plainMysql, "plain-mysql-reconnect", reconnectUrl));
+        Assert.assertEquals(1, mysqlCount.get());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testPropertyRfc8259ArbitraryNestedArrayRoundTrip200Seeds() {
+        ColumnType stringElem = new ColumnType("element", Type.STRING);
+        ColumnType arrStr = new ColumnType("arr1", Type.ARRAY);
+        arrStr.setChildTypes(Collections.singletonList(stringElem));
+        ColumnType arr2Str = new ColumnType("arr2", Type.ARRAY);
+        arr2Str.setChildTypes(Collections.singletonList(arrStr));
+        ColumnType dtElem = new ColumnType("dt", Type.DATETIMEV2);
+        ColumnType largeIntElem = new ColumnType("li", Type.LARGEINT);
+        ColumnType boolElem = new ColumnType("b", Type.BOOLEAN);
+
+        String[] utf8Pool = new String[] {"中文", "🚀", "é", "a\"b\\c", "\u0000\u0001\u001f", "\b\f\n\r\t"};
+        for (long seed = 1; seed <= 200; seed++) {
+            Random rng = new Random(seed * 0x9E3779B97F4A7C15L);
+            // 1. Arbitrary 1-level & 2-level nested STRING arrays with control chars, quotes, UTF-8, nulls
+            List<Object> expectedOuter = new ArrayList<>();
+            int outerLen = rng.nextInt(5);
+            for (int i = 0; i < outerLen; i++) {
+                if (rng.nextInt(5) == 0) {
+                    expectedOuter.add(null);
+                    continue;
+                }
+                List<Object> inner = new ArrayList<>();
+                int innerLen = rng.nextInt(6);
+                for (int j = 0; j < innerLen; j++) {
+                    if (rng.nextInt(5) == 0) {
+                        inner.add(null);
+                    } else {
+                        inner.add(randomTrickyString(rng, utf8Pool));
+                    }
+                }
+                expectedOuter.add(inner);
+            }
+            String json = encodeNestedJsonArray(expectedOuter);
+            List<Object> actual = (List<Object>) MySQLJdbcExecutor.decodeArrayText(json, arrStr);
+            Assert.assertEquals("seed=" + seed + " json=" + json, expectedOuter, actual);
+
+            // 2. DATETIMEV2 spanning proleptic year 0000..9999 with 0..6 fractional digits
+            int year = seed == 1 ? 0 : rng.nextInt(10000);
+            int month = 1 + rng.nextInt(12);
+            int day = 1 + rng.nextInt(28);
+            int hour = rng.nextInt(24);
+            int minute = rng.nextInt(60);
+            int second = rng.nextInt(60);
+            int micros = rng.nextBoolean() ? 0 : rng.nextInt(1_000_000);
+            String dtStr = micros == 0
+                    ? String.format("%04d-%02d-%02d %02d:%02d:%02d", year, month, day, hour, minute, second)
+                    : String.format("%04d-%02d-%02d %02d:%02d:%02d.%06d",
+                            year, month, day, hour, minute, second, micros);
+            List<Object> dtDecoded = (List<Object>) MySQLJdbcExecutor.decodeArrayText(
+                    "[\"" + dtStr + "\", null]", dtElem);
+            Assert.assertEquals(Arrays.asList(
+                    LocalDateTime.of(year, month, day, hour, minute, second, micros * 1000), null), dtDecoded);
+
+            // 3. Full 128-bit LARGEINT precision (no Double rounding) & BOOLEAN (true/false/0/1)
+            BigInteger bi = new BigInteger(126, rng).multiply(rng.nextBoolean() ? BigInteger.ONE : BigInteger.valueOf(-1));
+            List<Object> biDecoded = (List<Object>) MySQLJdbcExecutor.decodeArrayText(
+                    "[" + bi + ", \"" + bi + "\", null]", largeIntElem);
+            Assert.assertEquals(Arrays.asList(bi, bi, null), biDecoded);
+
+            List<Object> boolDecoded = (List<Object>) MySQLJdbcExecutor.decodeArrayText(
+                    "[true, false, 1, 0, null]", boolElem);
+            Assert.assertEquals(Arrays.asList(true, false, true, false, null), boolDecoded);
+        }
+    }
+
+    private static String randomTrickyString(Random rng, String[] utf8Pool) {
+        int len = rng.nextInt(12);
+        StringBuilder sb = new StringBuilder(len * 2);
+        for (int i = 0; i < len; i++) {
+            int kind = rng.nextInt(4);
+            if (kind == 0) {
+                sb.append((char) rng.nextInt(0x20));
+            } else if (kind == 1) {
+                sb.append(rng.nextBoolean() ? '"' : '\\');
+            } else if (kind == 2) {
+                sb.append(utf8Pool[rng.nextInt(utf8Pool.length)]);
+            } else {
+                sb.append((char) (0x20 + rng.nextInt(95)));
+            }
+        }
+        return sb.toString();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static String encodeNestedJsonArray(List<Object> list) {
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            Object elem = list.get(i);
+            if (elem == null) {
+                sb.append("null");
+            } else if (elem instanceof List) {
+                sb.append(encodeNestedJsonArray((List<Object>) elem));
+            } else {
+                sb.append('"');
+                String s = (String) elem;
+                for (int j = 0; j < s.length(); j++) {
+                    char ch = s.charAt(j);
+                    switch (ch) {
+                        case '"':
+                            sb.append("\\\"");
+                            break;
+                        case '\\':
+                            sb.append("\\\\");
+                            break;
+                        case '\b':
+                            sb.append("\\b");
+                            break;
+                        case '\f':
+                            sb.append("\\f");
+                            break;
+                        case '\n':
+                            sb.append("\\n");
+                            break;
+                        case '\r':
+                            sb.append("\\r");
+                            break;
+                        case '\t':
+                            sb.append("\\t");
+                            break;
+                        default:
+                            if (ch < 0x20) {
+                                sb.append(String.format("\\u%04x", (int) ch));
+                            } else {
+                                sb.append(ch);
+                            }
+                            break;
+                    }
+                }
+                sb.append('"');
+            }
+        }
+        sb.append(']');
+        return sb.toString();
     }
 
     @Test

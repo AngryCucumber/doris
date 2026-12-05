@@ -14,7 +14,6 @@ import org.apache.doris.common.ErrorCode;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.io.ByteArrayOutputStream;
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
@@ -24,7 +23,6 @@ import java.nio.file.Paths;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -43,6 +41,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 /** FE-owned management service. Query consumers only read published snapshots and the trusted clock. */
 public final class LicenseManager implements AutoCloseable {
@@ -175,12 +174,8 @@ public final class LicenseManager implements AutoCloseable {
         }
 
         Map<String, Object> toMap() {
-            Map<String, Object> value = new LinkedHashMap<>();
-            value.put("journal_id", journalId);
-            value.put("op_code", opCode);
-            value.put("kind", kind);
-            value.put("wall_millis", wallMillis);
-            return value;
+            return LicenseCodec.orderedMap("journal_id", journalId, "op_code", opCode,
+                    "kind", kind, "wall_millis", wallMillis);
         }
     }
 
@@ -304,13 +299,10 @@ public final class LicenseManager implements AutoCloseable {
         requireInitialized();
         if (action == Action.DEPLOYMENT) {
             Membership membership = host.membership();
-            Map<String, Object> body = new LinkedHashMap<>();
-            body.put("schema_version", 1);
-            body.put("product", "MassDB SQL");
-            body.put("deployment_id", committed.getDeploymentId().toString());
-            body.put("registered_fe_nodes", membership.feNodes);
-            body.put("registered_be_nodes", membership.beNodes);
-            return new LicenseManagementResult(200, body);
+            return new LicenseManagementResult(200, LicenseCodec.orderedMap(
+                    "schema_version", 1, "product", "MassDB SQL",
+                    "deployment_id", committed.getDeploymentId().toString(),
+                    "registered_fe_nodes", membership.feNodes, "registered_be_nodes", membership.beNodes));
         }
         if (action == Action.IMPORT_RECEIPT) {
             return importReceipt(payload);
@@ -538,64 +530,56 @@ public final class LicenseManager implements AutoCloseable {
         LicenseClock.Reading reading = currentClock == null ? null : currentClock.read();
         long seconds = reading == null ? 0 : reading.getTrustedMillis() / 1000;
         LicenseSnapshot.Evaluation evaluation = reading == null ? current.evaluate(seconds) : current.evaluate(reading);
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("status", evaluation.getPrimaryStatus().name());
         LicenseImportState state = imports;
         LicenseDocument effective = state == null ? null : currentCertificate(state, seconds);
-        body.put("expires_at", effective == null ? null : effective.getExpiresAt());
-        body.put("administrator", administrator);
+        Map<String, Object> body = LicenseCodec.orderedMap("status", evaluation.getPrimaryStatus().name(),
+                "expires_at", effective == null ? null : effective.getExpiresAt(), "administrator", administrator);
         if (administrator) {
             LicensePersistRecord record = committed;
-            body.put("deployment_id", record == null ? null : record.getDeploymentId().toString());
-            body.put("activated", record != null && record.isActivated());
-            body.put("recovery_ready", ready());
-            body.put("reasons", evaluation.getReasons());
-            body.put("warnings", evaluation.getWarnings());
-            body.put("trusted_utc", seconds);
-            body.put("clock_epoch", reading == null ? null : reading.getClockEpoch());
-            LicenseClock.Diagnostics clockDiagnostics = currentClock == null ? null : currentClock.diagnostics();
-            body.put("clock_committed_suspect", currentClock != null && currentClock.isCommittedSuspect());
-            body.put("clock_local_suspect", clockDiagnostics != null && clockDiagnostics.isLocalSuspect());
-            body.put("clock_startup_suspect", clockDiagnostics != null && clockDiagnostics.isStartupSuspect());
-            body.put("clock_settled", clockDiagnostics != null && clockDiagnostics.isSettled());
-            body.put("clock_enforced", currentClock != null && currentClock.isEnforced());
-            body.put("clock_pending_forward_seconds",
-                    clockDiagnostics == null ? 0 : clockDiagnostics.getPendingForwardMillis() / 1000);
-            body.put("clock_pending_age_seconds",
-                    clockDiagnostics == null ? 0 : clockDiagnostics.getPendingAgeMillis() / 1000);
-            body.put("clock_pending_startup", clockDiagnostics != null && clockDiagnostics.isPendingStartup());
-            body.put("clock_peer_verdict",
-                    clockDiagnostics == null ? null : clockDiagnostics.getPeerVerdict().name());
-            body.put("confirmed_utc", currentClock == null ? null : currentClock.confirmedNowMillis() / 1000);
-            body.put("registered_fe_nodes", current.getRegisteredFe());
-            body.put("registered_be_nodes", current.getRegisteredBe());
-            body.put("max_fe_nodes", effective == null ? null : effective.getMaxFeNodes());
-            body.put("max_be_nodes", effective == null ? null : effective.getMaxBeNodes());
-            body.put("base_max_fe_nodes", current.hasTrustedBaseCapacity() ? current.getBaseMaxFeNodes() : null);
-            body.put("base_max_be_nodes", current.hasTrustedBaseCapacity() ? current.getBaseMaxBeNodes() : null);
-            body.put("active", state == null ? null : details(state.getActive()));
-            body.put("pending", state == null ? null : details(state.getPending()));
-            body.put("highest_sequence", state == null ? 0 : state.getHighestSequence());
-            body.put("applied_version", getAppliedVersion());
-            body.put("trust_sha256", trustDigest);
-            body.put("invalid_slots", isolatedSlots);
-            body.put("replay_gaps", replayGapCount);
-            body.put("ignored_records", ignoredRecordCount);
-            List<Map<String, Object>> gaps = new ArrayList<>();
+            LicenseClock.Diagnostics diag = currentClock == null ? null : currentClock.diagnostics();
+            List<Map<String, Object>> gaps = new ArrayList<>(replayGaps.size());
             for (ReplayGap gap : replayGaps) {
                 gaps.add(gap.toMap());
             }
-            body.put("recent_replay_gaps", gaps);
+            body.putAll(LicenseCodec.orderedMap(
+                    "deployment_id", record == null ? null : record.getDeploymentId().toString(),
+                    "activated", record != null && record.isActivated(),
+                    "recovery_ready", ready(),
+                    "reasons", evaluation.getReasons(),
+                    "warnings", evaluation.getWarnings(),
+                    "trusted_utc", seconds,
+                    "clock_epoch", reading == null ? null : reading.getClockEpoch(),
+                    "clock_committed_suspect", currentClock != null && currentClock.isCommittedSuspect(),
+                    "clock_local_suspect", diag != null && diag.isLocalSuspect(),
+                    "clock_startup_suspect", diag != null && diag.isStartupSuspect(),
+                    "clock_settled", diag != null && diag.isSettled(),
+                    "clock_enforced", currentClock != null && currentClock.isEnforced(),
+                    "clock_pending_forward_seconds", diag == null ? 0 : diag.getPendingForwardMillis() / 1000,
+                    "clock_pending_age_seconds", diag == null ? 0 : diag.getPendingAgeMillis() / 1000,
+                    "clock_pending_startup", diag != null && diag.isPendingStartup(),
+                    "clock_peer_verdict", diag == null ? null : diag.getPeerVerdict().name(),
+                    "confirmed_utc", currentClock == null ? null : currentClock.confirmedNowMillis() / 1000,
+                    "registered_fe_nodes", current.getRegisteredFe(),
+                    "registered_be_nodes", current.getRegisteredBe(),
+                    "max_fe_nodes", effective == null ? null : effective.getMaxFeNodes(),
+                    "max_be_nodes", effective == null ? null : effective.getMaxBeNodes(),
+                    "base_max_fe_nodes", current.hasTrustedBaseCapacity() ? current.getBaseMaxFeNodes() : null,
+                    "base_max_be_nodes", current.hasTrustedBaseCapacity() ? current.getBaseMaxBeNodes() : null,
+                    "active", state == null ? null : details(state.getActive()),
+                    "pending", state == null ? null : details(state.getPending()),
+                    "highest_sequence", state == null ? 0 : state.getHighestSequence(),
+                    "applied_version", getAppliedVersion(),
+                    "trust_sha256", trustDigest,
+                    "invalid_slots", isolatedSlots,
+                    "replay_gaps", replayGapCount,
+                    "ignored_records", ignoredRecordCount,
+                    "recent_replay_gaps", gaps));
         }
         return new LicenseManagementResult(200, body);
     }
 
     private static List<Map<String, Object>> changes(LicenseImportPolicy.Prepared prepared) {
-        List<Map<String, Object>> result = new ArrayList<>();
-        for (LicenseImportPolicy.Change change : prepared.getChanges()) {
-            result.add(change.toMap());
-        }
-        return result;
+        return prepared.getChanges().stream().map(LicenseImportPolicy.Change::toMap).collect(Collectors.toList());
     }
 
     private static LicenseDocument currentCertificate(LicenseImportState state, long seconds) {
@@ -609,20 +593,12 @@ public final class LicenseManager implements AutoCloseable {
         if (slot == null) {
             return null;
         }
-        LicenseDocument document = slot.getDocument();
-        Map<String, Object> value = new LinkedHashMap<>();
-        value.put("license_id", document.getLicenseId());
-        value.put("fingerprint", document.getFingerprint());
-        value.put("customer_id", document.getCustomerId());
-        value.put("issuer", document.getIssuer());
-        value.put("edition", document.getEdition());
-        value.put("sequence", document.getSequence());
-        value.put("not_before", document.getNotBefore());
-        value.put("expires_at", document.getExpiresAt());
-        value.put("max_fe_nodes", document.getMaxFeNodes());
-        value.put("max_be_nodes", document.getMaxBeNodes());
-        value.put("features", document.getFeatures());
-        return value;
+        LicenseDocument doc = slot.getDocument();
+        return LicenseCodec.orderedMap("license_id", doc.getLicenseId(), "fingerprint", doc.getFingerprint(),
+                "customer_id", doc.getCustomerId(), "issuer", doc.getIssuer(), "edition", doc.getEdition(),
+                "sequence", doc.getSequence(), "not_before", doc.getNotBefore(), "expires_at", doc.getExpiresAt(),
+                "max_fe_nodes", doc.getMaxFeNodes(), "max_be_nodes", doc.getMaxBeNodes(),
+                "features", doc.getFeatures());
     }
 
     private LicenseImportPolicy.Context context() {
@@ -659,15 +635,9 @@ public final class LicenseManager implements AutoCloseable {
     }
 
     private Map<String, Object> response(String reason, String submission, String fingerprint, long version) {
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("reason", reason);
-        body.put("message", reason);
-        body.put("retryable", false);
-        body.put("submission_status", submission);
-        body.put("fingerprint", fingerprint);
-        body.put("committed_version", version);
-        body.put("applied_version", getAppliedVersion());
-        return body;
+        return LicenseCodec.orderedMap("reason", reason, "message", reason, "retryable", false,
+                "submission_status", submission, "fingerprint", fingerprint,
+                "committed_version", version, "applied_version", getAppliedVersion());
     }
 
     private LicenseManagementException failure(String reason, int status, String submission, String fingerprint) {
@@ -676,21 +646,10 @@ public final class LicenseManager implements AutoCloseable {
 
     private LicenseManagementException importFailure(LicenseException exception, String fingerprint) {
         LicenseErrorCode code = exception.getErrorCode();
-        int status;
-        switch (code) {
-            case IMPORT_CONFLICT:
-            case IMPORT_SUPERSEDED:
-            case STALE_IMPORT_DECISION:
-                status = 409;
-                break;
-            case IMPORT_NOT_READY:
-            case VERIFICATION_UNAVAILABLE:
-            case IMPORT_HISTORY_UNAVAILABLE:
-                status = 503;
-                break;
-            default:
-                status = 400;
-        }
+        int status = code == LicenseErrorCode.IMPORT_CONFLICT || code == LicenseErrorCode.IMPORT_SUPERSEDED
+                || code == LicenseErrorCode.STALE_IMPORT_DECISION ? 409
+                : code == LicenseErrorCode.IMPORT_NOT_READY || code == LicenseErrorCode.VERIFICATION_UNAVAILABLE
+                        || code == LicenseErrorCode.IMPORT_HISTORY_UNAVAILABLE ? 503 : 400;
         return failure("LICENSE_" + code.name(), status,
                 code == LicenseErrorCode.IMPORT_HISTORY_UNAVAILABLE ? "UNKNOWN" : "NOT_SUBMITTED", fingerprint);
     }
@@ -723,20 +682,14 @@ public final class LicenseManager implements AutoCloseable {
         synchronized (rates) {
             Bucket bucket = rates.get(principal);
             if (bucket == null) {
-                Iterator<Bucket> existing = rates.values().iterator();
-                while (existing.hasNext()) {
-                    if (now - existing.next().at >= TimeUnit.MINUTES.toNanos(1)) {
-                        existing.remove();
-                    }
-                }
+                rates.values().removeIf(b -> now - b.at >= TimeUnit.MINUTES.toNanos(1));
                 if (rates.size() >= MAX_RATE_IDENTITIES) {
                     throw failure("LICENSE_RATE_LIMITED", 429, "NOT_SUBMITTED", null);
                 }
                 bucket = new Bucket(now);
                 rates.put(principal, bucket);
             }
-            long elapsed = Math.max(0, now - bucket.at);
-            bucket.tokens = Math.min(3, bucket.tokens + elapsed / 6_000_000_000.0);
+            bucket.tokens = Math.min(3, bucket.tokens + Math.max(0, now - bucket.at) / 6_000_000_000.0);
             bucket.at = now;
             while (!bucket.recent.isEmpty() && now - bucket.recent.peekFirst() >= TimeUnit.MINUTES.toNanos(1)) {
                 bucket.recent.removeFirst();
@@ -1256,14 +1209,7 @@ public final class LicenseManager implements AutoCloseable {
 
     private static byte[] readManifest(String path) throws IOException {
         try (InputStream input = Files.newInputStream(Paths.get(path))) {
-            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-            byte[] chunk = new byte[4096];
-            int count;
-            while (buffer.size() <= 65536
-                    && (count = input.read(chunk, 0, Math.min(chunk.length, 65537 - buffer.size()))) != -1) {
-                buffer.write(chunk, 0, count);
-            }
-            return buffer.toByteArray();
+            return LicenseCodec.readAtMost(input, 65537);
         }
     }
 
@@ -1347,12 +1293,21 @@ public final class LicenseManager implements AutoCloseable {
             return;
         }
         loadTrust();
+        boolean wasLeader = leader;
         leadershipGeneration.incrementAndGet();
         leader = true;
         bootstrapEligible = pristineBootstrap;
         recoveryComplete = true;
         membershipDirty = true;
         suspectSinceNanos = Long.MIN_VALUE;
+        if (!wasLeader && uncertainCommit != null) {
+            // Env.transferToMaster() invokes onMasterStart() only after replaying the complete committed
+            // BDBJE quorum tail. Any pre-promotion uncertainCommit still absent from the journal never
+            // committed; clearing it prevents a cluster-wide LICENSE_NOT_READY deadlock after failover.
+            LOG.warn("Cleared aborted pre-promotion uncertain license commit version={} after master replay",
+                    uncertainCommit.getVersion());
+            uncertainCommit = null;
+        }
         if (repair != null) {
             repair.beginLeadership();
         }
@@ -1360,6 +1315,7 @@ public final class LicenseManager implements AutoCloseable {
         if (current != null) {
             current.setEnforced(host.isMaster());
         }
+        publish();
         queueMaintenance();
     }
 
@@ -1533,6 +1489,22 @@ public final class LicenseManager implements AutoCloseable {
         }
     }
 
+    private void launchAsyncCheck(AtomicBoolean running, Runnable task) {
+        try {
+            verification.execute(() -> {
+                try {
+                    task.run();
+                } catch (RuntimeException e) {
+                    warnMaintenance(e);
+                } finally {
+                    running.set(false);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            running.set(false);
+        }
+    }
+
     /** Once an hour the master compares every FE's effective trust digest with its own and only warns. */
     private void checkTrustDigests() {
         String local = trustDigest;
@@ -1546,24 +1518,14 @@ public final class LicenseManager implements AutoCloseable {
             }
             nextTrustCheckNanos = now + TRUST_CHECK_INTERVAL_NANOS;
         }
-        try {
-            verification.execute(() -> {
-                try {
-                    List<String> mismatches = host.trustDigestMismatches(local);
-                    if (!mismatches.isEmpty()) {
-                        LOG.warn("License trust differs between FEs: local trust_sha256={}, mismatched={}; "
-                                + "a certificate accepted by the master may be isolated on those FEs",
-                                local, mismatches);
-                    }
-                } catch (RuntimeException e) {
-                    warnMaintenance(e);
-                } finally {
-                    trustCheckRunning.set(false);
-                }
-            });
-        } catch (RejectedExecutionException e) {
-            trustCheckRunning.set(false);
-        }
+        launchAsyncCheck(trustCheckRunning, () -> {
+            List<String> mismatches = host.trustDigestMismatches(local);
+            if (!mismatches.isEmpty()) {
+                LOG.warn("License trust differs between FEs: local trust_sha256={}, mismatched={}; "
+                        + "a certificate accepted by the master may be isolated on those FEs",
+                        local, mismatches);
+            }
+        });
     }
 
     /** Readiness for protected reads on this FE, for load-balancer health checks; no detail beyond yes or no. */
@@ -1609,20 +1571,14 @@ public final class LicenseManager implements AutoCloseable {
         }
         LicenseClock.Event event = current.observe();
         LicenseClock.Diagnostics diagnostics = current.diagnostics();
-        switch (event) {
-            case FORWARD_PENDING:
-                LOG.warn("License clock observed a forward wall-clock correction of {} s; it is pending "
-                        + "confirmation and does not change the trusted time yet",
-                        diagnostics.getPendingForwardMillis() / 1000);
-                break;
-            case FORWARD_CONFIRMED:
-                LOG.warn("License clock confirmed a forward wall-clock correction; trusted time advanced");
-                break;
-            case FORWARD_DISCARDED:
-                LOG.info("License clock discarded a forward wall-clock correction that was taken back");
-                break;
-            default:
-                break;
+        if (event == LicenseClock.Event.FORWARD_PENDING) {
+            LOG.warn("License clock observed a forward wall-clock correction of {} s; it is pending "
+                    + "confirmation and does not change the trusted time yet",
+                    diagnostics.getPendingForwardMillis() / 1000);
+        } else if (event == LicenseClock.Event.FORWARD_CONFIRMED) {
+            LOG.warn("License clock confirmed a forward wall-clock correction; trusted time advanced");
+        } else if (event == LicenseClock.Event.FORWARD_DISCARDED) {
+            LOG.info("License clock discarded a forward wall-clock correction that was taken back");
         }
         boolean needsVerdict = diagnostics.getPendingForwardMillis() > 0 || diagnostics.isLocalSuspect();
         if (!needsVerdict) {
@@ -1643,29 +1599,19 @@ public final class LicenseManager implements AutoCloseable {
             expectedLeadership = leadershipGeneration.get();
             expectedPending = current.currentPendingGeneration();
         }
-        try {
-            verification.execute(() -> {
-                try {
-                    // Peers normally agree within seconds; the small startup tolerance tells a cluster-wide
-                    // correction from one FE that moved alone. The 12 h rollback tolerance would call a lone
-                    // one-hour jump "agreed" and confirm it at once (seen in the 2026-10-23 drill).
-                    LicenseClock.PeerVerdict verdict = host.peerClockVerdict(time.wallTimeMillis(),
-                            clockSettings.getStartupToleranceMillis());
-                    if (leadershipGeneration.get() == expectedLeadership && leader && host.isMaster()
-                            && current.setPeerVerdictIfCurrent(verdict, expectedPending)
-                            && verdict != LicenseClock.PeerVerdict.UNKNOWN) {
-                        LOG.warn("License clock peer check: this master's wall clock is {} with the majority of FEs",
-                                verdict == LicenseClock.PeerVerdict.AGREE ? "consistent" : "an outlier compared");
-                    }
-                } catch (RuntimeException e) {
-                    warnMaintenance(e);
-                } finally {
-                    peerClockCheckRunning.set(false);
-                }
-            });
-        } catch (RejectedExecutionException e) {
-            peerClockCheckRunning.set(false);
-        }
+        launchAsyncCheck(peerClockCheckRunning, () -> {
+            // Peers normally agree within seconds; the small startup tolerance tells a cluster-wide
+            // correction from one FE that moved alone. The 12 h rollback tolerance would call a lone
+            // one-hour jump "agreed" and confirm it at once (seen in the 2026-10-23 drill).
+            LicenseClock.PeerVerdict verdict = host.peerClockVerdict(time.wallTimeMillis(),
+                    clockSettings.getStartupToleranceMillis());
+            if (leadershipGeneration.get() == expectedLeadership && leader && host.isMaster()
+                    && current.setPeerVerdictIfCurrent(verdict, expectedPending)
+                    && verdict != LicenseClock.PeerVerdict.UNKNOWN) {
+                LOG.warn("License clock peer check: this master's wall clock is {} with the majority of FEs",
+                        verdict == LicenseClock.PeerVerdict.AGREE ? "consistent" : "an outlier compared");
+            }
+        });
     }
 
     static long watermarkIntervalMillis() {
@@ -1744,7 +1690,8 @@ public final class LicenseManager implements AutoCloseable {
     /** The query hot path reads only the atomically published view and allocation-free trusted clock. */
     public LicenseQueryStatus queryStatus() {
         PublishedState state = published;
-        return state.clock == null ? LicenseQueryStatus.LICENSE_NOT_READY : state.snapshot.queryStatus(state.clock);
+        return state.clock == null ? LicenseQueryStatus.LICENSE_NOT_READY
+                : state.snapshot.queryStatus(state.clock);
     }
 
     public Map<String, Object> capability() {

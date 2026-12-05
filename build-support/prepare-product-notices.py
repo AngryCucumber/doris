@@ -46,6 +46,10 @@ def read_text(path):
     return text
 
 
+def _write_json(path, obj):
+    path.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
 def source_identity():
     """Use checkout/archive evidence when available; unknown provenance can build locally."""
     commit = None
@@ -235,7 +239,7 @@ def inventory_java_package(package, destination):
               "licenseReviewComplete": False, "networkUsed": False,
               "outerJarCounts": dict(collections.Counter(p.relative_to(package).parts[0] for p in paths)),
               "uniqueArchives": len(archives), "archives": list(archives.values()), "occurrences": occurrences}
-    (destination / "java-inventory.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+    _write_json(destination / "java-inventory.json", result)
     components = []
     for item in archives.values():
         component = {"type": "library", "bom-ref": "urn:sha256:" + item["sha256"],
@@ -267,11 +271,11 @@ def inventory_java_package(package, destination):
             {"name": "massdb:upstream-source-version", "value": data["upstream"]["sourceVersion"]},
             {"name": "massdb:upstream-source-commit", "value": data["upstream"]["sourceCommit"]},
         ])
-    (destination / "java-sbom.cdx.json").write_text(json.dumps(bom, ensure_ascii=False, indent=2) + "\n")
+    _write_json(destination / "java-sbom.cdx.json", bom)
     pending = [item for item in archives.values() if item["issues"]]
     summary = {"outerJarCounts": result["outerJarCounts"], "uniqueArchives": len(archives),
                "archivesWithEvidenceGaps": len(pending), "licenseReviewComplete": False}
-    (destination / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    _write_json(destination / "summary.json", summary)
     with (destination / "review-queue.csv").open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(["sha256", "example_path", "coordinates", "declared_license_names", "evidence_gaps", "review_status"])
@@ -560,6 +564,19 @@ def file_digest(path):
     return checksum.hexdigest()
 
 
+def resolve_safe_relative_path(rel_value, base_dir):
+    if not isinstance(rel_value, str) or not rel_value or "\x00" in rel_value:
+        raise ValueError("Unsafe native extraction report path")
+    rel_spec = Path(rel_value)
+    if rel_spec.is_absolute() or ".." in rel_spec.parts:
+        raise ValueError("Unsafe native extraction report path")
+    base_resolved = base_dir.resolve()
+    target = (base_resolved / rel_spec).resolve()
+    if not target.is_relative_to(base_resolved) or target == base_resolved:
+        raise ValueError("Unsafe native extraction report path")
+    return target
+
+
 def assemble_package(source, destination, audit, ui_dist, fe_directory=None, native_evidence=None):
     """Create a new minimal full package; keep source inputs and installations untouched."""
     source, destination, audit = source.resolve(), destination.resolve(), audit.resolve()
@@ -597,7 +614,7 @@ def assemble_package(source, destination, audit, ui_dist, fe_directory=None, nat
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ui_dist / name, target)
     shutil.copy2(ROOT / "MODIFICATIONS.md", audit / "MODIFICATIONS.md")
-    (audit / "PRODUCT-PROVENANCE.json").write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    _write_json(audit / "PRODUCT-PROVENANCE.json", data)
     excluded = {"legal", "licenses", "LICENSE.txt", "LICENSE-MASSDB.txt", "LICENSE-dist.txt", "NOTICE.txt", "NOTICE-dist.txt",
                 "RELEASE-NOTES.txt", "MODIFICATIONS.md", "NATIVE-LINK-EVIDENCE.json", "BUILD-INFO.json",
                 "BUILD-STATUS.md", "BUILD-SOURCE.patch", "BUILD-SOURCE-HASHES.json", "PRODUCT-PROVENANCE.json",
@@ -662,16 +679,10 @@ def assemble_package(source, destination, audit, ui_dist, fe_directory=None, nat
             precomputed_hashes[binary] = actual_sha
             report_rel = item.get("archiveExtractionReport")
             if report_rel:
-                rel_spec = Path(report_rel)
-                if rel_spec.is_absolute() or ".." in rel_spec.parts:
-                    raise ValueError("Unsafe native extraction report path")
-                report = (source / rel_spec).resolve()
-                if (not report.is_relative_to(source) or not report.is_file()
-                        or file_digest(report) != item["archiveExtractionReportSha256"]):
+                report = resolve_safe_relative_path(report_rel, source)
+                if not report.is_file() or file_digest(report) != item["archiveExtractionReportSha256"]:
                     raise ValueError("Native extraction report does not match its evidence")
-                saved = (audit / report.relative_to(source)).resolve()
-                if not saved.is_relative_to(audit):
-                    raise ValueError("Unsafe native extraction report audit destination")
+                saved = resolve_safe_relative_path(report.relative_to(source.resolve()).as_posix(), audit)
                 saved.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(report, saved)
         shutil.copy2(native_evidence, audit / "NATIVE-LINK-EVIDENCE.json")
@@ -694,34 +705,34 @@ def assemble_package(source, destination, audit, ui_dist, fe_directory=None, nat
     (audit / "SHA256SUMS").write_text("".join(hashes), encoding="utf-8")
     result = {"package": str(destination), "regularFiles": len(hashes), "symbolsArchivedBytes": symbol_bytes,
               "source": data, "approvedForExternalRelease": False, "nativeEvidenceChecked": bool(native_evidence)}
-    (audit / "package-verification.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+    _write_json(audit / "package-verification.json", result)
     print(json.dumps({key: value for key, value in result.items() if key != "source"}))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_mutually_exclusive_group(required=True)
-    commands.add_argument("--metadata", action="store_true")
-    commands.add_argument("--company-notice", action="store_true", help="Print the company addendum from product metadata")
-    commands.add_argument("--check-company-notice", action="store_true", help="Check the source NOTICE against company metadata")
-    commands.add_argument("--inputs", action="store_true")
-    commands.add_argument("--check-ui", type=Path)
-    commands.add_argument("--check-fe-jar", type=Path)
-    commands.add_argument("--copy-ui-notices", type=Path, metavar="UI_DIST")
-    commands.add_argument("--install-fe", type=Path, metavar="FE_DIRECTORY")
-    commands.add_argument("--check-fe-inputs", action="store_true", help="Check provenance and local source inputs without network access")
-    commands.add_argument("--check-ui-toolchain", action="store_true", help="Check Node/npm before installing dependencies")
-    commands.add_argument("--inventory-java-package", type=Path, metavar="PACKAGE", help="Inventory JARs and nested notices offline; requires --destination")
-    commands.add_argument("--check-release-provenance", action="store_true", help="Require a known commit and clean source state for release")
-    commands.add_argument("--assemble-package", type=Path, metavar="COMPONENTS", help="Assemble a clean full package and separate audit records")
-    parser.add_argument("--destination", type=Path)
-    parser.add_argument("--ui-dist", type=Path)
-    parser.add_argument("--audit-directory", type=Path)
-    parser.add_argument("--fe-directory", type=Path, help="Use a freshly rebuilt FE with otherwise unchanged components")
-    parser.add_argument("--native-evidence", type=Path, help="Verify binary hashes and retain link evidence outside the package")
+    for flag, kw in (
+        ("--metadata", {"action": "store_true"}),
+        ("--company-notice", {"action": "store_true", "help": "Print the company addendum from product metadata"}),
+        ("--check-company-notice", {"action": "store_true", "help": "Check source NOTICE against company metadata"}),
+        ("--inputs", {"action": "store_true"}),
+        ("--check-ui", {"type": Path}),
+        ("--check-fe-jar", {"type": Path}),
+        ("--copy-ui-notices", {"type": Path, "metavar": "UI_DIST"}),
+        ("--install-fe", {"type": Path, "metavar": "FE_DIRECTORY"}),
+        ("--check-fe-inputs", {"action": "store_true", "help": "Check provenance and local source inputs offline"}),
+        ("--check-ui-toolchain", {"action": "store_true", "help": "Check Node/npm before installing dependencies"}),
+        ("--inventory-java-package", {"type": Path, "metavar": "PACKAGE"}),
+        ("--check-release-provenance", {"action": "store_true", "help": "Require known commit and clean source state"}),
+        ("--assemble-package", {"type": Path, "metavar": "COMPONENTS"}),
+    ):
+        commands.add_argument(flag, **kw)
+    for flag in ("--destination", "--ui-dist", "--audit-directory", "--fe-directory", "--native-evidence"):
+        parser.add_argument(flag, type=Path)
     args = parser.parse_args()
     if args.assemble_package:
-        if not args.destination or not args.audit_directory or not args.ui_dist:
+        if not (args.destination and args.audit_directory and args.ui_dist):
             parser.error("--assemble-package requires --destination, --audit-directory and --ui-dist")
         assemble_package(args.assemble_package, args.destination, args.audit_directory,
                          args.ui_dist, args.fe_directory, args.native_evidence)
@@ -730,8 +741,7 @@ def main():
             parser.error("--inventory-java-package requires --destination")
         inventory_java_package(args.inventory_java_package, args.destination)
     elif args.company_notice:
-        data = json.loads(read_text(ROOT / "dist/product-provenance.json"))
-        print(company_notice(data), end="")
+        print(company_notice(json.loads(read_text(ROOT / "dist/product-provenance.json"))), end="")
     elif args.check_company_notice:
         check_company_notice()
         print("Company NOTICE matches product metadata")

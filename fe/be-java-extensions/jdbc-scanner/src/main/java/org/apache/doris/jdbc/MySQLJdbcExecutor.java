@@ -50,6 +50,7 @@ import java.time.temporal.ChronoField;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
@@ -94,7 +95,7 @@ public class MySQLJdbcExecutor extends BaseJdbcExecutor {
     protected void initializeStatement(Connection conn, JdbcDataSourceConfig config, String sql) throws SQLException {
         if (config.getOp() == TJdbcOperation.READ) {
             if (config.getTableType() == TOdbcTableType.MYSQL) {
-                enableNestedStringJsonEscapeIfSupported(conn, config.createCacheKey());
+                enableNestedStringJsonEscapeIfSupported(conn, config.createCacheKey(), config.getJdbcUrl());
             }
             conn.setAutoCommit(false);
             Preconditions.checkArgument(sql != null, "SQL statement cannot be null for READ operation.");
@@ -113,6 +114,10 @@ public class MySQLJdbcExecutor extends BaseJdbcExecutor {
      * silently and caches non-support for plain MySQL or older Doris servers.
      */
     static boolean enableNestedStringJsonEscapeIfSupported(Connection conn, String datasourceKey) {
+        return enableNestedStringJsonEscapeIfSupported(conn, datasourceKey, null);
+    }
+
+    static boolean enableNestedStringJsonEscapeIfSupported(Connection conn, String datasourceKey, String jdbcUrl) {
         if (conn == null || datasourceKey == null) {
             return false;
         }
@@ -120,14 +125,17 @@ public class MySQLJdbcExecutor extends BaseJdbcExecutor {
         if (Boolean.FALSE.equals(supported)) {
             return false;
         }
+        boolean transparentReconnect = hasTransparentReconnect(jdbcUrl);
         Connection physicalConn = unwrapPhysicalConnection(conn);
-        if (Boolean.TRUE.equals(ESCAPE_CONFIGURED_CONNECTIONS.get(physicalConn))) {
+        if (!transparentReconnect && Boolean.TRUE.equals(ESCAPE_CONFIGURED_CONNECTIONS.get(physicalConn))) {
             return true;
         }
         try (Statement sessionStmt = conn.createStatement()) {
             sessionStmt.execute(SET_NESTED_STRING_JSON_ESCAPE_SQL);
             cacheEscapeSupport(datasourceKey, Boolean.TRUE);
-            ESCAPE_CONFIGURED_CONNECTIONS.put(physicalConn, Boolean.TRUE);
+            if (!transparentReconnect) {
+                ESCAPE_CONFIGURED_CONNECTIONS.put(physicalConn, Boolean.TRUE);
+            }
             return true;
         } catch (SQLException e) {
             cacheEscapeSupport(datasourceKey, Boolean.FALSE);
@@ -137,6 +145,24 @@ public class MySQLJdbcExecutor extends BaseJdbcExecutor {
             }
             return false;
         }
+    }
+
+    /**
+     * Connector/J URLs with transparent failover/reconnect can silently replace the underlying server
+     * session while keeping the same physical Connection object identity, resetting session variables.
+     */
+    static boolean hasTransparentReconnect(String jdbcUrl) {
+        if (jdbcUrl == null || jdbcUrl.isEmpty()) {
+            return false;
+        }
+        String lower = jdbcUrl.toLowerCase(Locale.ROOT);
+        return lower.contains("autoreconnect=true")
+                || lower.contains("autoreconnectforpools=true")
+                || lower.startsWith("jdbc:mysql:loadbalance:")
+                || lower.startsWith("jdbc:mysql:replication:")
+                || lower.startsWith("jdbc:mariadb:loadbalance:")
+                || lower.startsWith("jdbc:mariadb:replication:")
+                || lower.startsWith("jdbc:mariadb:failover:");
     }
 
     private static Connection unwrapPhysicalConnection(Connection conn) {

@@ -33,6 +33,7 @@ import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -221,6 +222,15 @@ final class LicenseCodec {
         return parseCanonicalUuid(value) != null;
     }
 
+    static Long longInRange(JsonNode object, String name, long min, long max) {
+        JsonNode value = object.get(name);
+        if (value == null || !value.isIntegralNumber() || !value.canConvertToLong()) {
+            return null;
+        }
+        long result = value.longValue();
+        return result >= min && result <= max ? result : null;
+    }
+
     static boolean hasExactFields(JsonNode object, Set<String> expected) {
         if (object == null || !object.isObject() || object.size() != expected.size()) {
             return false;
@@ -247,16 +257,39 @@ final class LicenseCodec {
     }
 
     static byte[] readBounded(InputStream input, int maximum) throws IOException {
-        ByteArrayOutputStream output = new ByteArrayOutputStream(Math.min(maximum, 8192));
+        byte[] data = readAtMost(input, maximum + 1);
+        if (data.length > maximum) {
+            throw new BodyTooLargeException();
+        }
+        return data;
+    }
+
+    static byte[] readAtMost(InputStream input, int limit) throws IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream(Math.min(limit, 8192));
         byte[] buffer = new byte[8192];
         int size;
-        while ((size = input.read(buffer, 0, Math.min(buffer.length, maximum - output.size() + 1))) != -1) {
-            if (size > maximum - output.size()) {
-                throw new BodyTooLargeException();
-            }
+        while (output.size() < limit
+                && (size = input.read(buffer, 0, Math.min(buffer.length, limit - output.size()))) != -1) {
             output.write(buffer, 0, size);
         }
         return output.toByteArray();
+    }
+
+    static Map<String, Object> orderedMap(Object... pairs) {
+        Map<String, Object> map = new LinkedHashMap<>(pairs.length / 2);
+        for (int i = 0; i < pairs.length; i += 2) {
+            map.put((String) pairs[i], pairs[i + 1]);
+        }
+        return map;
+    }
+
+    static Map<String, Object> unmodifiableOrderedMap(Object... pairs) {
+        return Collections.unmodifiableMap(orderedMap(pairs));
+    }
+
+    static boolean isHostChar(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                || c == '_' || c == '-' || c == '.' || c == ':' || c == '%';
     }
 
     static long awaitAppliedVersion(LongSupplier appliedVersion, long committedVersion, long timeoutMillis,

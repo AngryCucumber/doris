@@ -79,7 +79,7 @@ public final class LicensePersistRecord implements Writable {
         ObjectNode replacement = next(operation);
         writeImports(replacement, state);
         replacement.put("activated", isActivated() || activate);
-        ObjectNode versions = JSON.createObjectNode();
+        ObjectNode versions = retainClockVersions(clockState());
         for (LicenseImportState.Receipt receipt : state.getReceipts()) {
             retainVersion(versions, receipt.getFingerprint(), getVersion() + 1);
         }
@@ -88,9 +88,6 @@ public final class LicensePersistRecord implements Writable {
             if (slot != null) {
                 retainVersion(versions, slot.getDocument().getFingerprint(), getVersion() + 1);
             }
-        }
-        for (LicenseClockRepair.Receipt receipt : clockState().getReceipts().values()) {
-            retainVersion(versions, receipt.getFingerprint(), getVersion() + 1);
         }
         replacement.set("submission_versions", versions);
         return new LicensePersistRecord(replacement);
@@ -103,8 +100,7 @@ public final class LicensePersistRecord implements Writable {
         }
         writeClock(replacement, state);
         alignClockVersion(replacement);
-        ObjectNode versions = JSON.createObjectNode();
-        // License receipts and occupied slots outlive repair-history eviction.
+        ObjectNode versions = retainClockVersions(state);
         for (JsonNode receipt : data.get("receipts")) {
             retainVersion(versions, receipt.get("fingerprint").textValue(), getVersion() + 1);
         }
@@ -119,23 +115,30 @@ public final class LicensePersistRecord implements Writable {
                 }
             }
         }
-        for (LicenseClockRepair.Receipt receipt : state.getReceipts().values()) {
-            retainVersion(versions, receipt.getFingerprint(), getVersion() + 1);
-        }
         replacement.set("submission_versions", versions);
         return new LicensePersistRecord(replacement);
     }
 
+    private ObjectNode retainClockVersions(LicenseClockRepair.State state) {
+        ObjectNode versions = JSON.createObjectNode();
+        for (LicenseClockRepair.Receipt receipt : state.getReceipts().values()) {
+            retainVersion(versions, receipt.getFingerprint(), getVersion() + 1);
+        }
+        return versions;
+    }
+
     public LicensePersistRecord withClockSuspect() throws IOException {
-        ObjectNode replacement = next(INTEGRITY);
-        replacement.put("clock_suspect", true);
-        return new LicensePersistRecord(replacement);
+        return withClockSuspect(true);
     }
 
     /** The master's clock returned within tolerance; same shape as the suspect record, flag cleared. */
     public LicensePersistRecord withClockCleared() throws IOException {
+        return withClockSuspect(false);
+    }
+
+    private LicensePersistRecord withClockSuspect(boolean suspect) throws IOException {
         ObjectNode replacement = next(INTEGRITY);
-        replacement.put("clock_suspect", false);
+        replacement.put("clock_suspect", suspect);
         return new LicensePersistRecord(replacement);
     }
 
@@ -362,11 +365,8 @@ public final class LicensePersistRecord implements Writable {
                     reason = "INVALID_SLOT";
                 }
                 // Diagnostics only: the slot name, the key id the certificate names and the reason. Never the text.
-                Map<String, Object> detail = new LinkedHashMap<>();
-                detail.put("slot", names[i]);
-                detail.put("key_id", LicenseConfirmationIds.keyIdHint(compact));
-                detail.put("reason", reason);
-                isolated.add(detail);
+                isolated.add(LicenseCodec.orderedMap(
+                        "slot", names[i], "key_id", LicenseConfirmationIds.keyIdHint(compact), "reason", reason));
             }
         }
         try {
@@ -482,11 +482,11 @@ public final class LicensePersistRecord implements Writable {
     }
 
     private static long number(JsonNode object, String name) throws IOException {
-        JsonNode value = object.get(name);
-        if (value == null || !value.isIntegralNumber() || !value.canConvertToLong() || value.longValue() < 0) {
+        Long value = LicenseCodec.longInRange(object, name, 0, Long.MAX_VALUE);
+        if (value == null) {
             throw invalid();
         }
-        return value.longValue();
+        return value;
     }
 
     private static String text(JsonNode object, String name, int max) throws IOException {

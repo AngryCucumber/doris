@@ -20,6 +20,7 @@
 #include <rapidjson/document.h>
 
 #include <memory>
+#include <random>
 #include <string>
 
 #include "vec/columns/column_array.h"
@@ -209,5 +210,93 @@ TEST(ToStringMethodTest, NestedStringRfc8259JsonEscapingTest) {
     struct_val.push_back(Field::create_field<TYPE_STRING>(String("line1\n\"line2\"")));
     ASSERT_EQ(R"({"msg":"line1\n\"line2\""})",
               serialize(struct_type, Field::create_field<TYPE_STRUCT>(struct_val), true));
+}
+
+TEST(ToStringMethodTest, PropertyRfc8259BijectionAcross200RandomizedArrays) {
+    auto nullable_str = std::make_shared<DataTypeNullable>(std::make_shared<DataTypeString>());
+    auto arr_type = std::make_shared<DataTypeArray>(nullable_str);
+    auto nested_arr_type =
+            std::make_shared<DataTypeArray>(std::make_shared<DataTypeNullable>(arr_type));
+
+    const std::vector<std::string> utf8_tokens = {"中文", "🚀", "é", "\"", "\\", "\n", "\r", "\t"};
+    auto random_str = [&](std::mt19937_64& rng) {
+        std::string s;
+        size_t len = rng() % 18;
+        for (size_t i = 0; i < len; ++i) {
+            uint64_t kind = rng() % 4;
+            if (kind == 0) {
+                s.push_back(static_cast<char>(rng() % 0x20));
+            } else if (kind == 1) {
+                s += utf8_tokens[rng() % utf8_tokens.size()];
+            } else {
+                s.push_back(static_cast<char>(0x20 + (rng() % 95)));
+            }
+        }
+        return s;
+    };
+
+    for (uint64_t seed = 1; seed <= 200; ++seed) {
+        std::mt19937_64 rng(seed * 0x9E3779B97F4A7C15ULL);
+        Array outer;
+        std::vector<std::optional<std::vector<std::optional<std::string>>>> expected;
+        size_t outer_len = rng() % 5;
+        for (size_t i = 0; i < outer_len; ++i) {
+            if (rng() % 5 == 0) {
+                outer.push_back(Field());
+                expected.emplace_back(std::nullopt);
+                continue;
+            }
+            Array inner;
+            std::vector<std::optional<std::string>> exp_inner;
+            size_t inner_len = rng() % 6;
+            for (size_t j = 0; j < inner_len; ++j) {
+                if (rng() % 5 == 0) {
+                    inner.push_back(Field());
+                    exp_inner.emplace_back(std::nullopt);
+                } else {
+                    std::string val = random_str(rng);
+                    inner.push_back(Field::create_field<TYPE_STRING>(val));
+                    exp_inner.emplace_back(std::move(val));
+                }
+            }
+            outer.push_back(Field::create_field<TYPE_ARRAY>(inner));
+            expected.emplace_back(std::move(exp_inner));
+        }
+
+        auto col = nested_arr_type->create_column();
+        col->insert(Field::create_field<TYPE_ARRAY>(outer));
+        auto out = ColumnString::create();
+        BufferWritable bw(*out);
+        auto opts = DataTypeSerDe::get_default_format_options();
+        opts.escape_nested_string_to_json = true;
+        nested_arr_type->get_serde()->to_string(*col, 0, bw, opts);
+        bw.commit();
+        std::string encoded = out->get_data_at(0).to_string();
+
+        rapidjson::Document doc;
+        doc.Parse(encoded.data(), encoded.size());
+        ASSERT_FALSE(doc.HasParseError()) << "seed=" << seed << " encoded=" << encoded;
+        ASSERT_TRUE(doc.IsArray());
+        ASSERT_EQ(expected.size(), doc.Size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            if (!expected[i].has_value()) {
+                ASSERT_TRUE(doc[static_cast<rapidjson::SizeType>(i)].IsNull());
+                continue;
+            }
+            const auto& arr_val = doc[static_cast<rapidjson::SizeType>(i)];
+            ASSERT_TRUE(arr_val.IsArray());
+            ASSERT_EQ(expected[i]->size(), arr_val.Size());
+            for (size_t j = 0; j < expected[i]->size(); ++j) {
+                const auto& elem = arr_val[static_cast<rapidjson::SizeType>(j)];
+                if (!(*expected[i])[j].has_value()) {
+                    ASSERT_TRUE(elem.IsNull());
+                } else {
+                    ASSERT_TRUE(elem.IsString());
+                    ASSERT_EQ(*(*expected[i])[j],
+                              std::string(elem.GetString(), elem.GetStringLength()));
+                }
+            }
+        }
+    }
 }
 } // namespace doris::vectorized

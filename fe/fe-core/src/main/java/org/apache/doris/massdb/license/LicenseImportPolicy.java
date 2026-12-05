@@ -12,7 +12,6 @@ import org.apache.doris.massdb.license.LicenseImportState.Slot;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -42,11 +41,8 @@ public final class LicenseImportPolicy {
 
         private Change(ChangeCode code, Object... fields) {
             this.code = code;
-            Map<String, Object> result = new LinkedHashMap<>();
-            result.put("code", code.name());
-            for (int i = 0; i < fields.length; i += 2) {
-                result.put((String) fields[i], fields[i + 1]);
-            }
+            Map<String, Object> result = LicenseCodec.orderedMap("code", code.name());
+            result.putAll(LicenseCodec.orderedMap(fields));
             this.value = Collections.unmodifiableMap(result);
         }
 

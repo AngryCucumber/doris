@@ -189,18 +189,17 @@ public final class LicenseClockRepair {
 
         /** Exact challenge schema consumed by the offline issuer. No monotonic absolute value leaks. */
         public Map<String, Object> toClaims() {
-            Map<String, Object> fields = new LinkedHashMap<>();
-            fields.put("schema_version", 1);
-            fields.put("product", "MassDB SQL");
-            fields.put("deployment_id", deploymentId.toString());
-            fields.put("nonce", nonce);
-            fields.put("clock_epoch", clockEpoch);
-            fields.put("repair_authorization_version", repairAuthorizationVersion);
-            fields.put("leader_term", leaderTerm.toString());
-            fields.put("observed_wall_at", observedWallAt);
-            fields.put("observed_high_water_at", observedHighWaterAt);
-            fields.put("valid_for_seconds", CHALLENGE_VALID_SECONDS);
-            return Collections.unmodifiableMap(fields);
+            return LicenseCodec.unmodifiableOrderedMap(
+                    "schema_version", 1,
+                    "product", "MassDB SQL",
+                    "deployment_id", deploymentId.toString(),
+                    "nonce", nonce,
+                    "clock_epoch", clockEpoch,
+                    "repair_authorization_version", repairAuthorizationVersion,
+                    "leader_term", leaderTerm.toString(),
+                    "observed_wall_at", observedWallAt,
+                    "observed_high_water_at", observedHighWaterAt,
+                    "valid_for_seconds", CHALLENGE_VALID_SECONDS);
         }
 
         public UUID getDeploymentId() {

@@ -7,12 +7,19 @@
 
 package org.apache.doris.massdb.license;
 
+import java.util.Arrays;
 import java.util.Collections;
-import java.util.LinkedHashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 /** Structured safe error. Never attach a parser/provider exception containing request input. */
 public final class LicenseManagementException extends Exception {
+    private static final Set<String> RETRYABLE_REASONS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            "LICENSE_NOT_READY", "LICENSE_IMPORT_NOT_READY", "LICENSE_NOT_LEADER", "LICENSE_RATE_LIMITED",
+            "LICENSE_MANAGEMENT_BUSY", "LICENSE_METADATA_UNAVAILABLE", "LICENSE_STORE_UNAVAILABLE",
+            "LICENSE_STALE_IMPORT_DECISION")));
+
     private final String reason;
     private final int httpStatus;
     private final int sqlErrorCode;
@@ -33,18 +40,14 @@ public final class LicenseManagementException extends Exception {
         }
         this.reason = reason;
         this.httpStatus = httpStatus;
-        boolean history = reason.endsWith("HISTORY_UNAVAILABLE");
-        sqlErrorCode = history ? 6204 : httpStatus == 409 ? 6202
-                : httpStatus == 429 || httpStatus == 503 ? 6203 : 6201;
+        sqlErrorCode = reason.endsWith("HISTORY_UNAVAILABLE") ? 6204
+                : httpStatus == 409 ? 6202 : httpStatus == 429 || httpStatus == 503 ? 6203 : 6201;
         sqlState = sqlErrorCode >= 6203 ? "HY000" : "45000";
-        // A recovering or catching-up FE answers in about this time; clients honour it instead of hammering.
         retryAfterSeconds = httpStatus == 429 ? 6 : "LICENSE_NOT_READY".equals(reason) && httpStatus == 503 ? 30 : 0;
-        Map<String, Object> values = new LinkedHashMap<>();
-        values.put("reason", reason);
-        values.put("message", reason);
-        values.put("retryable", retryable(reason, httpStatus, submissionStatus));
-        values.put("submission_status", submissionStatus);
-        values.put("fingerprint", fingerprint);
+        boolean retryable = "COMMITTED".equals(submissionStatus) ? httpStatus == 202
+                : "NOT_SUBMITTED".equals(submissionStatus) && RETRYABLE_REASONS.contains(reason);
+        Map<String, Object> values = LicenseCodec.orderedMap("reason", reason, "message", reason,
+                "retryable", retryable, "submission_status", submissionStatus, "fingerprint", fingerprint);
         if (repairId != null) {
             values.put("repair_id", repairId);
         }
@@ -54,31 +57,6 @@ public final class LicenseManagementException extends Exception {
             values.put("retry_after_seconds", retryAfterSeconds);
         }
         body = Collections.unmodifiableMap(values);
-    }
-
-    private static boolean retryable(String reason, int httpStatus, String submissionStatus) {
-        if ("COMMITTED".equals(submissionStatus)) {
-            // This means polling the receipt for application, never resubmitting the mutation.
-            return httpStatus == 202;
-        }
-        if (!"NOT_SUBMITTED".equals(submissionStatus)) {
-            // UNKNOWN must be confirmed by fingerprint/repair_id; a transport status cannot
-            // establish that retrying a state-changing request is safe.
-            return false;
-        }
-        switch (reason) {
-            case "LICENSE_NOT_READY":
-            case "LICENSE_IMPORT_NOT_READY":
-            case "LICENSE_NOT_LEADER":
-            case "LICENSE_RATE_LIMITED":
-            case "LICENSE_MANAGEMENT_BUSY":
-            case "LICENSE_METADATA_UNAVAILABLE":
-            case "LICENSE_STORE_UNAVAILABLE":
-            case "LICENSE_STALE_IMPORT_DECISION":
-                return true;
-            default:
-                return false;
-        }
     }
 
     public String getReason() {

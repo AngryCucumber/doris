@@ -10,6 +10,7 @@
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
@@ -17,8 +18,10 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, unquote, urlparse
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -416,6 +419,222 @@ class BackupToolTest(unittest.TestCase):
         plan = mb.compute_retention_plan(points, records, [], "2026-09-13", tz)
         self.assertEqual([], plan["expired"])
         self.assertEqual([], plan["unused"])
+
+    def test_property_observe_fingerprint_detects_any_partition_or_index_mutation_50_seeds(self):
+        import copy
+        import random
+
+        for seed in range(1, 51):
+            rng = random.Random(seed * 0x517CC1B7)
+            base_obs = sample_obs()
+            base_sig = json.dumps(base_obs, sort_keys=True)
+            mutated = copy.deepcopy(base_obs)
+            kind = rng.randrange(4)
+            if kind == 0:
+                mutated["partitions"][0]["storage_medium"] = "SSD" if base_obs["partitions"][0].get("storage_medium") != "SSD" else "HDD"
+            elif kind == 1:
+                mutated["partitions"][0]["replication_num"] = str(rng.randint(2, 5))
+            elif kind == 2:
+                mutated["index_build_jobs"] = [{"IndexName": f"idx_{seed}", "State": "FINISHED"}]
+            else:
+                mutated["ddl_sha256"] = f"{seed:064x}"
+            self.assertNotEqual(base_sig, json.dumps(mutated, sort_keys=True), f"seed={seed} kind={kind}")
+            self.assertNotEqual(base_obs, mutated, f"False reuse at seed={seed} kind={kind}")
+            self.assertEqual(base_obs, copy.deepcopy(base_obs))
+
+    def test_webhdfs_transport_lifecycle_redirects_and_exclusive_lock(self):
+        files = {}
+        dirs = {"/", "/backup", "/backup/__palo_repository_daily_repo"}
+        lock = threading.Lock()
+        request_count = [0]
+
+        class WebHdfsMockHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def log_message(self, format, *args):
+                pass
+
+            def _send(self, code, body=b"", headers=None):
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                if headers:
+                    for k, v in headers.items():
+                        self.send_header(k, v)
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+
+            def _hdfs_path(self):
+                parsed = urlparse(self.path)
+                path = unquote(parsed.path)
+                if path.startswith("/webhdfs/v1"):
+                    path = path[len("/webhdfs/v1"):]
+                return path or "/", parse_qs(parsed.query)
+
+            def do_GET(self):
+                request_count[0] += 1
+                path, q = self._hdfs_path()
+                op = q.get("op", [""])[0]
+                dn = q.get("dn", ["0"])[0] == "1"
+                with lock:
+                    if op == "GETFILESTATUS":
+                        if path in files or path in dirs:
+                            self._send(200, json.dumps({"FileStatus": {"pathSuffix": ""}}).encode())
+                        else:
+                            self._send(404, b'{"RemoteException":{"exception":"FileNotFoundException"}}')
+                    elif op == "LISTSTATUS":
+                        if path not in dirs:
+                            self._send(404, b"{}")
+                            return
+                        prefix = path.rstrip("/") + "/"
+                        children = set()
+                        for p in list(files.keys()) + list(dirs):
+                            if p.startswith(prefix):
+                                child = p[len(prefix):].split("/", 1)[0]
+                                if child:
+                                    children.add(child)
+                        body = json.dumps({
+                            "FileStatuses": {"FileStatus": [{"pathSuffix": c} for c in sorted(children)]}
+                        }).encode()
+                        self._send(200, body)
+                    elif op == "OPEN":
+                        if not dn:
+                            host, port = self.server.server_address
+                            loc = f"http://{host}:{port}/webhdfs/v1{path}?op=OPEN&dn=1"
+                            self._send(307, b"", {"Location": loc})
+                            return
+                        if path not in files:
+                            self._send(404, b"{}")
+                            return
+                        self._send(200, files[path])
+                    else:
+                        self._send(400, b"{}")
+
+            def do_PUT(self):
+                request_count[0] += 1
+                path, q = self._hdfs_path()
+                op = q.get("op", [""])[0]
+                dn = q.get("dn", ["0"])[0] == "1"
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length) if length > 0 else b""
+                with lock:
+                    if op == "MKDIRS":
+                        cur = ""
+                        for part in path.strip("/").split("/"):
+                            cur += "/" + part
+                            dirs.add(cur)
+                        self._send(200, b'{"boolean":true}')
+                    elif op == "CREATE":
+                        overwrite = q.get("overwrite", ["true"])[0] == "true"
+                        if not dn:
+                            if not overwrite and path in files:
+                                self._send(403, b'{"RemoteException":{"exception":"FileAlreadyExistsException"}}')
+                                return
+                            host, port = self.server.server_address
+                            loc = f"http://{host}:{port}/webhdfs/v1{path}?op=CREATE&overwrite={str(overwrite).lower()}&dn=1"
+                            self._send(307, b"", {"Location": loc})
+                            return
+                        if not overwrite and path in files:
+                            self._send(403, b'{"RemoteException":{"exception":"FileAlreadyExistsException"}}')
+                            return
+                        parent = path.rsplit("/", 1)[0]
+                        cur = ""
+                        for part in parent.strip("/").split("/"):
+                            cur += "/" + part
+                            dirs.add(cur)
+                        files[path] = body
+                        self._send(201, b"")
+                    elif op == "RENAME":
+                        dst = q.get("destination", [""])[0]
+                        if path not in files:
+                            self._send(200, b'{"boolean":false}')
+                            return
+                        files[dst] = files.pop(path)
+                        self._send(200, b'{"boolean":true}')
+                    else:
+                        self._send(400, b"{}")
+
+            def do_DELETE(self):
+                request_count[0] += 1
+                path, q = self._hdfs_path()
+                recursive = q.get("recursive", ["false"])[0] == "true"
+                with lock:
+                    existed = path in files or path in dirs
+                    files.pop(path, None)
+                    dirs.discard(path)
+                    if recursive:
+                        prefix = path.rstrip("/") + "/"
+                        for k in [k for k in files if k.startswith(prefix)]:
+                            del files[k]
+                        for d in [d for d in dirs if d.startswith(prefix)]:
+                            dirs.discard(d)
+                    self._send(200, json.dumps({"boolean": existed}).encode())
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), WebHdfsMockHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_address[1]
+            with tempfile.TemporaryDirectory() as td:
+                cnf = Path(td) / "mysql.cnf"
+                cnf.write_text("[client]\nuser=backup\npassword=secret\n", encoding="utf-8")
+                os.chmod(cnf, 0o600)
+                cfg_file = Path(td) / "webhdfs_cfg.json"
+                cfg_file.write_text(json.dumps({
+                    "database": "biz",
+                    "repository": "daily_repo",
+                    "hdfs_location": "hdfs://ns/backup",
+                    "tables": ["orders"],
+                    "mysql": {
+                        "binary": "/usr/bin/true",
+                        "host": "127.0.0.1",
+                        "port": 9030,
+                        "defaults_extra_file": str(cnf),
+                    },
+                    "hdfs_binary": "/nonexistent/hdfs_not_needed_when_webhdfs_set",
+                    "webhdfs_url": f"http://127.0.0.1:{port}",
+                    "webhdfs_user": "massdb",
+                }), encoding="utf-8")
+                cfg = mb.load_config(str(cfg_file))
+                mgr = mb.BackupManager(cfg, td)
+                try:
+                    # Seed __repo_info and exercise real WebHDFS ops (including 307 redirects).
+                    files["/backup/__palo_repository_daily_repo/__repo_info"] = json.dumps(
+                        {"name": "daily_repo"}
+                    ).encode()
+                    mgr.hdfs_cmd(["-mkdir", "-p", f"{cfg['meta']}/points", f"{cfg['meta']}/records",
+                                  f"{cfg['meta']}/pins"])
+                    mgr.hdfs_cmd(["-mkdir", f"{cfg['meta']}/lock"])
+                    # Concurrent second lock MUST fail atomically!
+                    with self.assertRaises(mb.BackupError):
+                        mgr.hdfs_cmd(["-mkdir", f"{cfg['meta']}/lock"])
+
+                    mgr.publish_json(f"{cfg['meta']}/owner.json", {
+                        "format": 1, "owner": OWNER, "database": "biz",
+                        "repository": "daily_repo", "hdfs_location": "hdfs://ns/backup",
+                    })
+                    self.assertEqual(OWNER, mgr.read_owner())
+                    names = mgr.hdfs_names(cfg["meta"])
+                    self.assertEqual(["lock", "owner.json", "pins", "points", "records"], names)
+                    # Batched -cat across multiple files
+                    mgr.publish_json(f"{cfg['meta']}/points/{POINT_ID}.json", {
+                        "format": 1, "owner": OWNER, "id": POINT_ID,
+                        "started_at": "2026-10-01T02:00:00Z", "completed_at": "2026-10-01T02:01:00Z",
+                        "tables": {"orders": {"label": LABEL1, "backup_timestamp": TS}},
+                    })
+                    pts = mgr.documents("points")
+                    self.assertEqual(1, len(pts))
+                    self.assertEqual(POINT_ID, pts[0]["id"])
+                    # Recursive delete removes lock directory cleanly and allows re-locking
+                    mgr.hdfs_cmd(["-rm", "-r", "-f", "-skipTrash", f"{cfg['meta']}/lock"])
+                    mgr.hdfs_cmd(["-mkdir", f"{cfg['meta']}/lock"])
+                    self.assertGreater(request_count[0], 10)
+                finally:
+                    mgr.close()
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

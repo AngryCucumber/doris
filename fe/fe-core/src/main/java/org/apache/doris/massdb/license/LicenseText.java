@@ -53,6 +53,29 @@ public final class LicenseText {
         return true;
     }
 
+    /** Allocation-free check for ASCII digits bounded to {@code maxLength}. */
+    static boolean isDigits(String value, int maxLength) {
+        if (value == null || value.isEmpty() || value.length() > maxLength) {
+            return false;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Parses a TCP port in [1, 65535], returning -1 for any invalid or oversized input. */
+    static int parsePort(String value) {
+        if (!isDigits(value, 5)) {
+            return -1;
+        }
+        int port = Integer.parseInt(value);
+        return port >= 1 && port <= 65535 ? port : -1;
+    }
+
     private static boolean forbidden(int point) {
         for (int[] interval : FORBIDDEN) {
             if (point >= interval[0] && point <= interval[1]) {

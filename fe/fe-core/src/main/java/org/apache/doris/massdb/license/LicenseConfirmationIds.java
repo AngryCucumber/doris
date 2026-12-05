@@ -12,6 +12,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
 import java.util.Base64;
+import java.util.Map;
 import java.util.UUID;
 
 /** Bounded confirmation hints. A hint establishes neither signature validity nor a committed fact. */
@@ -61,13 +62,32 @@ public final class LicenseConfirmationIds {
         try {
             JsonNode claims = LicenseCodec.parseStrictObject(JSON, LicenseCodec.decodeCanonicalBase64Url(parts[1]));
             JsonNode id = claims.get("repair_id");
-            if (id == null || !id.isTextual()) {
-                return null;
-            }
-            UUID parsed = LicenseCodec.parseCanonicalUuid(id.textValue());
+            UUID parsed = id != null && id.isTextual() ? LicenseCodec.parseCanonicalUuid(id.textValue()) : null;
             return parsed != null ? parsed.toString() : null;
         } catch (IOException | IllegalArgumentException ignored) {
             return null;
+        }
+    }
+
+    /** Attach a safe receipt locator (fingerprint or repair_id) to an UNKNOWN error response body. */
+    static void attachUnknownHint(Map<String, Object> body, LicenseManager.Action action, String payload,
+            boolean includeValidate) {
+        try {
+            if (action == LicenseManager.Action.IMPORT
+                    || (includeValidate && action == LicenseManager.Action.VALIDATE)) {
+                body.put("fingerprint", LicenseVerifier.fingerprint(payload));
+            } else if (action == LicenseManager.Action.IMPORT_RECEIPT && LicenseText.isHex64(payload)) {
+                body.put("fingerprint", payload);
+            } else if (action == LicenseManager.Action.CLOCK_REPAIR_RECEIPT && LicenseCodec.isCanonicalUuid(payload)) {
+                body.put("repair_id", payload);
+            } else if (action == LicenseManager.Action.CLOCK_REPAIR) {
+                String repairId = repairIdHint(payload);
+                if (repairId != null) {
+                    body.put("repair_id", repairId);
+                }
+            }
+        } catch (Exception ignored) {
+            // An invalid or oversized candidate has no trustworthy confirmation identifier.
         }
     }
 }

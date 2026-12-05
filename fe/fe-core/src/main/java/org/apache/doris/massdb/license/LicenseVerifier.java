@@ -165,15 +165,11 @@ public final class LicenseVerifier {
     }
 
     private static long number(JsonNode object, String name, long minimum, long maximum) throws LicenseException {
-        JsonNode value = object.get(name);
-        if (value == null || !value.isIntegralNumber() || !value.canConvertToLong()) {
+        Long value = LicenseCodec.longInRange(object, name, minimum, maximum);
+        if (value == null) {
             throw new LicenseException(LicenseErrorCode.INVALID_CLAIMS);
         }
-        long result = value.longValue();
-        if (result < minimum || result > maximum) {
-            throw new LicenseException(LicenseErrorCode.INVALID_CLAIMS);
-        }
-        return result;
+        return value;
     }
 
     private static String text(JsonNode object, String name, int maximum, LicenseErrorCode errorCode)

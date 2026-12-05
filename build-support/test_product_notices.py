@@ -702,6 +702,37 @@ if '--assemble-package' in sys.argv:
         with self.assertRaisesRegex(ValueError, "Unregistered source changes.*unregistered_tool\\.py"):
             headers.check(root)
 
+    def test_property_archive_extraction_report_rejects_randomized_path_traversals_50_seeds(self):
+        import random
+
+        base = self.root / "safe-base"
+        base.mkdir(parents=True, exist_ok=True)
+        outside = self.root / "outside-secret.json"
+        outside.write_text("{}\n", encoding="utf-8")
+        symlink_escape = base / "link_out.json"
+        symlink_escape.symlink_to(outside)
+
+        for seed in range(1, 51):
+            rng = random.Random(seed * 0x94D049BB)
+            kind = rng.randrange(5)
+            if kind == 0:
+                bad_rel = "/".join([".."] * rng.randint(1, 5)) + f"/escape_{seed}.json"
+            elif kind == 1:
+                bad_rel = f"/tmp/abs_escape_{seed}.json"
+            elif kind == 2:
+                bad_rel = f"sub_{seed}/../../escape_{seed}.json"
+            elif kind == 3:
+                bad_rel = f"sub_{seed}\x00/report.json"
+            else:
+                bad_rel = "link_out.json"
+            with self.assertRaisesRegex(ValueError, "Unsafe native extraction report path"):
+                notices.resolve_safe_relative_path(bad_rel, base)
+
+            good_rel = f"sub_{seed}/report_{seed}.json"
+            resolved = notices.resolve_safe_relative_path(good_rel, base)
+            self.assertTrue(resolved.is_relative_to(base.resolve()))
+            self.assertNotEqual(resolved, base.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

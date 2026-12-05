@@ -60,7 +60,6 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Base64;
-import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -134,7 +133,7 @@ public class LicenseController extends RestBaseController {
     @GetMapping("/health")
     public ResponseEntity<?> health(HttpServletRequest request, HttpServletResponse response) {
         if (needRedirect(request.getScheme())) {
-            return failure(403, "HTTPS_REQUIRED", "HTTPS is required when enable_https is enabled", false, false);
+            return httpsRequired();
         }
         boolean ready;
         try {
@@ -142,8 +141,7 @@ public class LicenseController extends RestBaseController {
         } catch (RuntimeException e) {
             ready = false;
         }
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("status", ready ? "READY" : "NOT_READY");
+        Map<String, Object> body = LicenseCodec.orderedMap("status", ready ? "READY" : "NOT_READY");
         if (!ready) {
             body.put("retry_after_seconds", LicenseQueryGuard.NOT_READY_RETRY_AFTER_SECONDS);
         }
@@ -159,7 +157,7 @@ public class LicenseController extends RestBaseController {
     @GetMapping("/capability")
     public ResponseEntity<?> capability(HttpServletRequest request, HttpServletResponse response) {
         if (needRedirect(request.getScheme())) {
-            return failure(403, "HTTPS_REQUIRED", "HTTPS is required when enable_https is enabled", false, false);
+            return httpsRequired();
         }
         ConnectContext previous = ConnectContext.get();
         try {
@@ -181,10 +179,14 @@ public class LicenseController extends RestBaseController {
         }
     }
 
+    private ResponseEntity<?> httpsRequired() {
+        return failure(403, "HTTPS_REQUIRED", "HTTPS is required when enable_https is enabled", false, false);
+    }
+
     private ResponseEntity<?> handle(Action action, String identifier,
             HttpServletRequest request, HttpServletResponse response) {
         if (needRedirect(request.getScheme())) {
-            return failure(403, "HTTPS_REQUIRED", "HTTPS is required when enable_https is enabled", false, false);
+            return httpsRequired();
         }
         ConnectContext previous = ConnectContext.get();
         try {
@@ -386,7 +388,7 @@ public class LicenseController extends RestBaseController {
                     }
                     String forwardedPort = firstHeaderValue(request.getHeader("X-Forwarded-Port"));
                     if (forwardedPort != null && !explicitHostPort) {
-                        int parsed = parsePort(forwardedPort);
+                        int parsed = LicenseText.parsePort(forwardedPort);
                         if (parsed < 1) {
                             throw new CsrfFailure();
                         }
@@ -423,20 +425,6 @@ public class LicenseController extends RestBaseController {
         int comma = header.indexOf(',');
         String first = (comma >= 0 ? header.substring(0, comma) : header).trim();
         return first.isEmpty() ? null : first;
-    }
-
-    private static int parsePort(String value) {
-        if (value.isEmpty() || value.length() > 5) {
-            return -1;
-        }
-        for (int i = 0; i < value.length(); i++) {
-            char c = value.charAt(i);
-            if (c < '0' || c > '9') {
-                return -1;
-            }
-        }
-        int port = Integer.parseInt(value);
-        return port >= 1 && port <= 65535 ? port : -1;
     }
 
     static String parsePayload(Action action, byte[] body) throws BadLicenseRequest {
@@ -517,8 +505,8 @@ public class LicenseController extends RestBaseController {
             if (Config.enable_https) {
                 // Trust this FE's key store, not only the JVM default trust store (review L11).
                 tls = LicenseFeTls.call();
-                schemes.register("https", new ConnectTracking(new SSLConnectionSocketFactory(tls.context, tls.verifier),
-                        connected));
+                schemes.register("https", new ConnectTracking(
+                        new SSLConnectionSocketFactory(tls.context, tls.verifier), connected));
             }
             BasicHttpClientConnectionManager connections = new BasicHttpClientConnectionManager(schemes.build(),
                     (route, configuration) -> new DefaultManagedHttpClientConnection("license-management", 8192));
@@ -647,22 +635,7 @@ public class LicenseController extends RestBaseController {
     private static ResponseEntity<?> submissionUnknown(Action action, String payload) {
         Map<String, Object> body = errorBody("LICENSE_SUBMISSION_UNKNOWN",
                 "Query the receipt before retrying", true, true);
-        try {
-            if (action == Action.IMPORT) {
-                body.put("fingerprint", LicenseVerifier.fingerprint(payload));
-            } else if (action == Action.IMPORT_RECEIPT) {
-                body.put("fingerprint", payload);
-            } else if (action == Action.CLOCK_REPAIR_RECEIPT) {
-                body.put("repair_id", payload);
-            } else if (action == Action.CLOCK_REPAIR) {
-                String repairId = LicenseConfirmationIds.repairIdHint(payload);
-                if (repairId != null) {
-                    body.put("repair_id", repairId);
-                }
-            }
-        } catch (Exception ignored) {
-            // An invalid candidate may not provide a usable receipt identifier.
-        }
+        LicenseConfirmationIds.attachUnknownHint(body, action, payload, false);
         return response(503, body, null);
     }
 
@@ -677,14 +650,9 @@ public class LicenseController extends RestBaseController {
     }
 
     private static Map<String, Object> errorBody(String reason, String message, boolean retryable, boolean unknown) {
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("reason", reason);
-        body.put("message", message);
-        body.put("retryable", retryable);
-        body.put("submission_status", unknown ? "UNKNOWN" : "NOT_SUBMITTED");
-        body.put("committed_version", null);
-        body.put("applied_version", null);
-        return body;
+        return LicenseCodec.orderedMap("reason", reason, "message", message, "retryable", retryable,
+                "submission_status", unknown ? "UNKNOWN" : "NOT_SUBMITTED",
+                "committed_version", null, "applied_version", null);
     }
 
     private static ResponseEntity<?> response(int status, Map<String, Object> body, String retryAfter) {
@@ -692,23 +660,10 @@ public class LicenseController extends RestBaseController {
         headers.setContentType(MediaType.APPLICATION_JSON);
         headers.setCacheControl("no-store");
         headers.set("X-Content-Type-Options", "nosniff");
-        if (isDigits(retryAfter, 6)) {
+        if (LicenseText.isDigits(retryAfter, 6)) {
             headers.set("Retry-After", retryAfter);
         }
         return ResponseEntity.status(status).headers(headers).body(body);
-    }
-
-    private static boolean isDigits(String value, int maxLength) {
-        if (value == null || value.isEmpty() || value.length() > maxLength) {
-            return false;
-        }
-        for (int i = 0; i < value.length(); i++) {
-            char c = value.charAt(i);
-            if (c < '0' || c > '9') {
-                return false;
-            }
-        }
-        return true;
     }
 
     private static void restoreContext(ConnectContext previous) {

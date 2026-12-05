@@ -64,8 +64,7 @@ final class LicenseFeTls {
 
     /** The context and a fresh name check for one call. */
     static Call call() throws TrustUnavailable {
-        Trust trust = trust();
-        return new Call(trust.context, new Verifier());
+        return new Call(trust().context, new Verifier());
     }
 
     /** One of the reasons above for a failed call, or null when the failure is not about TLS. */

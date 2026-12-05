@@ -40,7 +40,6 @@ import org.apache.doris.tablefunction.MetadataTableValuedFunction;
 import org.apache.doris.tablefunction.NumbersTableValuedFunction;
 import org.apache.doris.tablefunction.TableValuedFunctionIf;
 
-import java.util.LinkedHashMap;
 import java.util.Map;
 
 /** Shared FE read admission. Caller owns execution lifetime and trusted top-level write purpose. */
@@ -97,10 +96,8 @@ public final class LicenseQueryGuard {
             return;
         }
         String reason = reason(status);
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("reason", reason);
-        body.put("message", reason);
-        body.put("retryable", status == LicenseQueryStatus.LICENSE_NOT_READY);
+        Map<String, Object> body = LicenseCodec.orderedMap("reason", reason, "message", reason,
+                "retryable", status == LicenseQueryStatus.LICENSE_NOT_READY);
         if (status == LicenseQueryStatus.LICENSE_NOT_READY) {
             body.put("retry_after_seconds", NOT_READY_RETRY_AFTER_SECONDS);
         }

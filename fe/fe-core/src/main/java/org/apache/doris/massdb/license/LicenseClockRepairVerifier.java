@@ -185,12 +185,11 @@ public final class LicenseClockRepairVerifier {
     }
 
     private static long number(JsonNode node, String name, long min, long max) throws LicenseRepairException {
-        JsonNode value = node.get(name);
-        if (value == null || !value.isIntegralNumber() || !value.canConvertToLong()
-                || value.longValue() < min || value.longValue() > max) {
+        Long value = LicenseCodec.longInRange(node, name, min, max);
+        if (value == null) {
             throw invalid();
         }
-        return value.longValue();
+        return value;
     }
 
     private static UUID uuid(JsonNode node, String name) throws LicenseRepairException {

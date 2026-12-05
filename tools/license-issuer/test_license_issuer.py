@@ -837,6 +837,37 @@ class LicenseFixedVectorTest(unittest.TestCase):
     def test_repair_signing_exactly_matches_shared_fixed_jws(self):
         self.fixed_jws("time_repair")
 
+    def test_property_jws_signature_verified_before_payload_parse_and_crlf_pem_50_seeds(self):
+        import random
+
+        vector = next(item for item in self.vectors["massdb_jws"] if item["purpose"] == "license")
+        rfc = next(item for item in self.vectors["rfc8032"] if item["name"] == vector["key_vector"])
+        _, public = self.write_keys(rfc)
+        pub_pem = public.read_text(encoding="ascii")
+        segments = vector["compact"].split(".")
+        raw_sig = bytearray(issuer._decode(segments[2]))
+
+        for seed in range(1, 51):
+            rng = random.Random(seed * 0x9E3779B9)
+            # 1. CRLF / mixed-line-ending single PEM block always normalizes to identical raw key bytes.
+            crlf_pem = pub_pem.replace("\n", "\r\n") if seed % 2 == 0 else pub_pem
+            pub_copy = self.root / f"pub_{seed}.pem"
+            pub_copy.write_bytes(crlf_pem.encode("ascii"))
+            self.assertEqual(
+                self.openssl.public_spki_der(public),
+                self.openssl.public_spki_der(pub_copy),
+            )
+
+            # 2. Tampered signature with corrupt non-JSON payload MUST fail at signature check BEFORE JSON parse.
+            bad_payload = b64(bytes(rng.getrandbits(8) for _ in range(rng.randint(1, 48))))
+            bad_sig = bytearray(raw_sig)
+            bad_sig[rng.randrange(len(bad_sig))] ^= 1 << rng.randrange(8)
+            tampered = self.root / f"tampered_{seed}.jws"
+            tampered.write_text(f"{segments[0]}.{bad_payload}.{b64(bytes(bad_sig))}", encoding="ascii")
+            with self.assertRaises(issuer.IssuerError) as ctx:
+                issuer.verify(self.openssl, tampered, pub_copy, vector["kid"], at=1800000000)
+            self.assertIn("signature", str(ctx.exception).lower())
+
 
 if __name__ == "__main__":
     unittest.main()

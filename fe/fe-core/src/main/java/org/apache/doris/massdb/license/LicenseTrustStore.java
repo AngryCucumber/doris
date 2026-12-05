@@ -245,32 +245,37 @@ public final class LicenseTrustStore {
         if (added == null) {
             throw invalid();
         }
+        return new LicenseTrustStore(mergeCompatible(added, LicenseErrorCode.INVALID_TRUST_STORE));
+    }
+
+    private Map<Purpose, Map<String, PublicKey>> mergeCompatible(LicenseTrustStore other, LicenseErrorCode error)
+            throws LicenseException {
         Map<Purpose, Map<String, PublicKey>> merged = new EnumMap<>(Purpose.class);
         for (Purpose purpose : Purpose.values()) {
             merged.put(purpose, new HashMap<>());
         }
         Map<String, Purpose> keyPurposes = new HashMap<>();
-        for (LicenseTrustStore store : new LicenseTrustStore[] {this, added}) {
+        for (LicenseTrustStore store : new LicenseTrustStore[] {this, other}) {
             for (Purpose purpose : Purpose.values()) {
                 for (Map.Entry<String, PublicKey> entry : store.getKeys(purpose).entrySet()) {
-                    for (Purpose other : Purpose.values()) {
-                        if (other != purpose && merged.get(other).containsKey(entry.getKey())) {
-                            throw invalid();
+                    for (Purpose p : Purpose.values()) {
+                        if (p != purpose && merged.get(p).containsKey(entry.getKey())) {
+                            throw new LicenseException(error);
                         }
                     }
                     PublicKey existing = merged.get(purpose).get(entry.getKey());
                     if (existing != null && !Arrays.equals(existing.getEncoded(), entry.getValue().getEncoded())) {
-                        throw invalid();
+                        throw new LicenseException(error);
                     }
                     Purpose previous = keyPurposes.put(encode(entry.getValue()), purpose);
                     if (previous != null && previous != purpose) {
-                        throw invalid();
+                        throw new LicenseException(error);
                     }
                     merged.get(purpose).put(entry.getKey(), entry.getValue());
                 }
             }
         }
-        return new LicenseTrustStore(merged);
+        return merged;
     }
 
     /** SHA-256 of the effective key set, independent of manifest formatting, field order or key order. */
@@ -313,27 +318,7 @@ public final class LicenseTrustStore {
             throw invalid();
         }
         // A key identifier or key value never silently changes meaning across any purpose during an upgrade.
-        for (Purpose purpose : Purpose.values()) {
-            for (Map.Entry<String, PublicKey> old : getKeys(purpose).entrySet()) {
-                PublicKey next = replacement.getKeys(purpose).get(old.getKey());
-                if (next != null && !Arrays.equals(old.getValue().getEncoded(), next.getEncoded())) {
-                    throw new LicenseException(LicenseErrorCode.KEY_STILL_REQUIRED);
-                }
-                for (Purpose other : Purpose.values()) {
-                    if (other == purpose) {
-                        continue;
-                    }
-                    if (replacement.getKeys(other).containsKey(old.getKey())) {
-                        throw new LicenseException(LicenseErrorCode.KEY_STILL_REQUIRED);
-                    }
-                    for (PublicKey otherKey : replacement.getKeys(other).values()) {
-                        if (Arrays.equals(old.getValue().getEncoded(), otherKey.getEncoded())) {
-                            throw new LicenseException(LicenseErrorCode.KEY_STILL_REQUIRED);
-                        }
-                    }
-                }
-            }
-        }
+        mergeCompatible(replacement, LicenseErrorCode.KEY_STILL_REQUIRED);
         Set<String> required = new HashSet<>(archivedLicenseKeys);
         for (LicenseDocument document : retained) {
             if (document != null) {

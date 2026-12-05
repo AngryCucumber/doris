@@ -18,6 +18,8 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.util.Random;
+
 class LicenseSqlRedactorTest {
     @Test
     void ordinarySqlIsUnchanged() {
@@ -156,6 +158,56 @@ class LicenseSqlRedactorTest {
                     Assertions.assertSame(restored.originStmt, restored.getSafeSql());
                 }
             }
+        }
+    }
+
+    @Test
+    void propertyRedactorNeverLeaksTokensAndPreservesOrdinarySqlAcross200Seeds() {
+        String[] sensitiveTemplates = new String[] {
+                "ADMIN IMPORT LICENSE '%s'",
+                "ADMIN VALIDATE LICENSE '%s'",
+                "ADMIN REPAIR LICENSE CLOCK '%s'",
+                "SELECT 1; /* nested /* c */ */ ADMIN IMPORT LICENSE '%s'",
+                "PREPARE p FROM 'ADMIN IMPORT LICENSE ''%s'''",
+                "ADMIN -- line\\\n still comment\n IMPORT LICENSE '%s'"
+        };
+        String[] commentEmbeddedTemplates = new String[] {
+                "SELECT 1 /* ADMIN IMPORT LICENSE '%s' */",
+                "SELECT 1 -- continued\\\n ; ADMIN IMPORT LICENSE '%s'"
+        };
+        String[] ordinaryTemplates = new String[] {
+                "SELECT %s FROM license WHERE col = '%s'",
+                "INSERT INTO t_license VALUES ('%s', 'admin_notes')",
+                "SHOW CREATE TABLE `license_%s`",
+                "SELECT /* license %s */ 1 + 2"
+        };
+        for (long seed = 1; seed <= 200; seed++) {
+            Random rng = new Random(seed * 0x517CC1B727220A95L);
+            String secret = "hdr" + Long.toHexString(rng.nextLong()) + "."
+                    + "pay" + Long.toHexString(rng.nextLong()) + "."
+                    + "sig" + Long.toHexString(rng.nextLong());
+
+            String sensitiveSql = String.format(sensitiveTemplates[rng.nextInt(sensitiveTemplates.length)], secret);
+            String redacted = LicenseSqlRedactor.redact(sensitiveSql);
+            Assertions.assertEquals(LicenseSqlRedactor.REDACTED, redacted, "seed=" + seed + " sql=" + sensitiveSql);
+            Assertions.assertFalse(redacted.contains(secret), "secret leaked for seed=" + seed);
+            Assertions.assertTrue(LicenseSqlRedactor.isSensitive(sensitiveSql));
+            Assertions.assertTrue(LicenseSqlRedactor.requiresNativeParser(sensitiveSql));
+
+            String embeddedSql = String.format(
+                    commentEmbeddedTemplates[rng.nextInt(commentEmbeddedTemplates.length)], secret);
+            String embeddedRedacted = LicenseSqlRedactor.redact(embeddedSql);
+            Assertions.assertEquals(LicenseSqlRedactor.REDACTED, embeddedRedacted,
+                    "seed=" + seed + " sql=" + embeddedSql);
+            Assertions.assertFalse(embeddedRedacted.contains(secret), "secret leaked in comment for seed=" + seed);
+            Assertions.assertFalse(LicenseSqlRedactor.requiresNativeParser(embeddedSql));
+
+            String ident = "col_" + Math.abs(rng.nextInt(10000));
+            String ordinarySql = String.format(ordinaryTemplates[rng.nextInt(ordinaryTemplates.length)], ident, ident);
+            Assertions.assertSame(ordinarySql, LicenseSqlRedactor.redact(ordinarySql),
+                    "ordinary SQL altered for seed=" + seed + " sql=" + ordinarySql);
+            Assertions.assertFalse(LicenseSqlRedactor.isSensitive(ordinarySql));
+            Assertions.assertFalse(LicenseSqlRedactor.requiresNativeParser(ordinarySql));
         }
     }
 }
