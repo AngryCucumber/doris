@@ -154,6 +154,7 @@ public final class LicensePublicTrustProbe {
             for (Class<?> type : new Class<?>[] {LicenseTrustStore.class, LicenseTrustStore.Purpose.class,
                     LicenseException.class,
                     org.apache.doris.massdb.license.LicenseText.class,
+                    Class.forName("org.apache.doris.massdb.license.LicenseCodec"),
                     org.apache.doris.massdb.license.LicenseDocument.class,
                     org.apache.doris.massdb.license.LicenseErrorCode.class,
                     org.apache.doris.massdb.license.LicenseVerifier.class,

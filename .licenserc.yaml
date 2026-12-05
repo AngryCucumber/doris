@@ -86,6 +86,7 @@ header:
     - "tools/backup-restore/test_massdb_backup.sh"
     - "tools/fe-stall-collect.sh"
     - "tools/fe-thread-dump-summary.py"
+    - "tools/test_fe_stall_collect.sh"
     - "tools/license-checks/LicensePublicTrustProbe.java"
     - "tools/license-checks/LicenseReleaseProbe.java"
     - "tools/license-checks/review_public_trust.py"

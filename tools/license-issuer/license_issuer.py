@@ -12,6 +12,7 @@ import argparse
 import base64
 import binascii
 from datetime import datetime, timezone
+import errno
 import hashlib
 import json
 import os
@@ -23,6 +24,17 @@ import tempfile
 import time
 import uuid
 
+try:
+    from cryptography.exceptions import InvalidSignature as _CryptoInvalidSignature
+    from cryptography.hazmat.primitives import serialization as _crypto_serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519 as _crypto_ed25519
+    _HAS_CRYPTOGRAPHY = True
+except ImportError:
+    _CryptoInvalidSignature = None
+    _crypto_serialization = None
+    _crypto_ed25519 = None
+    _HAS_CRYPTOGRAPHY = False
+
 
 MAX_CERTIFICATE_BYTES = 64 * 1024
 MAX_EPOCH_SECOND = 253402300799
@@ -31,6 +43,18 @@ MAX_NODES = 2147483647
 MAX_REPAIR_BYTES = 16 * 1024
 REPAIR_TTL_SECONDS = 24 * 60 * 60
 SPKI_ED25519_PREFIX = bytes.fromhex("302a300506032b6570032100")
+PKCS8_ED25519_PREFIX = bytes.fromhex("302e020100300506032b657004220420")
+_HARDLINK_UNSUPPORTED_ERRNOS = frozenset(
+    code for code in (
+        getattr(errno, "EPERM", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "EXDEV", None),
+        getattr(errno, "EMLINK", None),
+        getattr(errno, "EINVAL", None),
+    )
+    if code is not None
+)
 CLAIM_NAMES = {
     "schema_version", "policy_version", "license_id", "issuer", "customer_id",
     "product", "deployment_id", "issued_at", "not_before", "expires_at",
@@ -208,7 +232,8 @@ def _json_bytes(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
 
 
-def _parse_jws(data, expected_kid, expected_type, validator, maximum):
+def _parse_jws_envelope(data, expected_kid, expected_type, maximum):
+    """Validate framing, header, kid, and 64-byte signature before parsing untrusted payload JSON."""
     _text(expected_kid, 128)
     if len(data) > maximum:
         raise IssuerError("Signed document exceeds the permitted size")
@@ -226,11 +251,18 @@ def _parse_jws(data, expected_kid, expected_type, validator, maximum):
     _text(header["kid"], 128)
     if header["kid"] != expected_kid:
         raise IssuerError("Certificate kid does not match the pinned key")
-    claims = validator(parse_json(_decode(parts[1])))
     signature = _decode(parts[2])
     if len(signature) != 64:
         raise IssuerError("Ed25519 signature must be exactly 64 bytes")
-    return claims, (parts[0] + "." + parts[1]).encode("ascii"), signature
+    return parts[1], (parts[0] + "." + parts[1]).encode("ascii"), signature
+
+
+def _parse_jws(data, expected_kid, expected_type, validator, maximum):
+    payload_segment, signing_input, signature = _parse_jws_envelope(
+        data, expected_kid, expected_type, maximum
+    )
+    claims = validator(parse_json(_decode(payload_segment)))
+    return claims, signing_input, signature
 
 
 def parse_certificate(data, expected_kid):
@@ -276,12 +308,102 @@ def parse_repair(data, expected_kid):
                       MAX_REPAIR_BYTES)
 
 
+def _normalize_pem_der(material, private=False):
+    """Normalize CRLF PEM line endings and strictly extract DER bytes from a single PEM block."""
+    marker = b"PRIVATE KEY" if private else b"PUBLIC KEY"
+    try:
+        material.decode("ascii")
+    except UnicodeError:
+        raise IssuerError("Expected an unencrypted PKCS8 private key or SPKI public key") from None
+    normalized = material.replace(b"\r\n", b"\n")
+    if b"\r" in normalized:
+        raise IssuerError("Expected an unencrypted PKCS8 private key or SPKI public key")
+    begin_line = b"-----BEGIN " + marker + b"-----"
+    end_line = b"-----END " + marker + b"-----"
+    lines = normalized.split(b"\n")
+    while lines and lines[-1] == b"":
+        lines.pop()
+    if len(lines) < 3 or lines[0] != begin_line or lines[-1] != end_line:
+        raise IssuerError("Expected an unencrypted PKCS8 private key or SPKI public key")
+    body_lines = lines[1:-1]
+    if any(not line or b"-----" in line for line in body_lines):
+        raise IssuerError("Expected an unencrypted PKCS8 private key or SPKI public key")
+    try:
+        der = base64.b64decode(b"".join(body_lines), validate=True)
+    except (ValueError, binascii.Error):
+        raise IssuerError("Expected an unencrypted PKCS8 private key or SPKI public key") from None
+    clean_pem = b"\n".join(lines) + b"\n"
+    return clean_pem, der
+
+
+def _is_standard_ed25519_pkcs8(der):
+    return len(der) == 48 and der.startswith(PKCS8_ED25519_PREFIX)
+
+
+def _is_ed25519_spki(der):
+    return len(der) == 44 and der.startswith(SPKI_ED25519_PREFIX)
+
+
+class CryptographyBackend:
+    """Optional in-process Ed25519 backend using python-cryptography (zero openssl subprocesses)."""
+
+    def __init__(self):
+        if not _HAS_CRYPTOGRAPHY:
+            raise IssuerError("Python cryptography library is not available")
+
+    def generate_keypair(self):
+        private_key = _crypto_ed25519.Ed25519PrivateKey.generate()
+        private_pem = private_key.private_bytes(
+            encoding=_crypto_serialization.Encoding.PEM,
+            format=_crypto_serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=_crypto_serialization.NoEncryption(),
+        )
+        public_pem = private_key.public_key().public_bytes(
+            encoding=_crypto_serialization.Encoding.PEM,
+            format=_crypto_serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        return private_pem, public_pem
+
+    def public_spki_der(self, source):
+        clean_pem, der = _normalize_pem_der(read_bounded(source, 16384), private=False)
+        try:
+            key = _crypto_serialization.load_pem_public_key(clean_pem)
+        except Exception:
+            raise IssuerError("The supplied key is not an Ed25519 key") from None
+        if not isinstance(key, _crypto_ed25519.Ed25519PublicKey) or not _is_ed25519_spki(der):
+            raise IssuerError("The supplied key is not an Ed25519 key")
+        return der
+
+    def sign_bytes(self, private_key_path, signing_input):
+        clean_pem, _der = _normalize_pem_der(read_bounded(private_key_path, 16384), private=True)
+        try:
+            key = _crypto_serialization.load_pem_private_key(clean_pem, password=None)
+        except Exception:
+            raise IssuerError("Expected an unencrypted PKCS8 private key or SPKI public key") from None
+        if not isinstance(key, _crypto_ed25519.Ed25519PrivateKey):
+            raise IssuerError("The supplied key is not an Ed25519 key")
+        return key.sign(signing_input)
+
+    def verify_bytes(self, public_key_path, signing_input, signature):
+        clean_pem, der = _normalize_pem_der(read_bounded(public_key_path, 16384), private=False)
+        try:
+            key = _crypto_serialization.load_pem_public_key(clean_pem)
+        except Exception:
+            raise IssuerError("The supplied key is not an Ed25519 key") from None
+        if not isinstance(key, _crypto_ed25519.Ed25519PublicKey) or not _is_ed25519_spki(der):
+            raise IssuerError("The supplied key is not an Ed25519 key")
+        try:
+            key.verify(signature, signing_input)
+        except _CryptoInvalidSignature:
+            raise IssuerError("Ed25519 signature verification failed") from None
+
+
 class OpenSsl:
     def __init__(self, executable):
         self.executable = executable
         version = self.run(["version"])
-        if not version.startswith(b"OpenSSL 3."):
-            raise IssuerError("OpenSSL 3 is required; select it with --openssl")
+        if re.match(rb"^OpenSSL ([3-9]|[1-9][0-9]+)\.", version) is None:
+            raise IssuerError("OpenSSL 3 or newer is required; select it with --openssl")
 
     def run(self, args):
         try:
@@ -295,20 +417,51 @@ class OpenSsl:
         return result.stdout
 
     def key_material(self, source, directory, private=False):
-        material = read_bounded(source, 16384)
-        marker = b"PRIVATE KEY" if private else b"PUBLIC KEY"
-        if not material.startswith(b"-----BEGIN " + marker + b"-----\n"):
-            raise IssuerError("Expected an unencrypted PKCS8 private key or SPKI public key")
+        clean_pem, der = _normalize_pem_der(read_bounded(source, 16384), private=private)
         key_path = Path(directory) / ("private.pem" if private else "public.pem")
-        key_path.write_bytes(material)
+        key_path.write_bytes(clean_pem)
         key_path.chmod(0o600)
-        arguments = ["pkey", "-in", str(key_path)]
         if not private:
-            arguments.append("-pubin")
-        public = self.run([*arguments, "-pubout", "-outform", "DER"])
-        if len(public) != 44 or not public.startswith(SPKI_ED25519_PREFIX):
+            if not _is_ed25519_spki(der):
+                raise IssuerError("The supplied key is not an Ed25519 key")
+            return key_path
+        if _is_standard_ed25519_pkcs8(der):
+            return key_path
+        public = self.run(["pkey", "-in", str(key_path), "-pubout", "-outform", "DER"])
+        if not _is_ed25519_spki(public):
             raise IssuerError("The supplied key is not an Ed25519 key")
         return key_path
+
+    def generate_keypair(self):
+        with tempfile.TemporaryDirectory(prefix="massdb-license-") as directory:
+            private = Path(directory) / "generated-private.pem"
+            self.run(["genpkey", "-algorithm", "ED25519", "-out", str(private)])
+            private.chmod(0o600)
+            public = self.run(["pkey", "-in", str(private), "-pubout"])
+            return private.read_bytes(), public
+
+    def public_spki_der(self, source):
+        _clean_pem, der = _normalize_pem_der(read_bounded(source, 16384), private=False)
+        if not _is_ed25519_spki(der):
+            raise IssuerError("The supplied key is not an Ed25519 key")
+        return der
+
+    def sign_bytes(self, private_key_path, signing_input):
+        with tempfile.TemporaryDirectory(prefix="massdb-license-") as directory:
+            key = self.key_material(private_key_path, directory, private=True)
+            message = Path(directory) / "signing-input"
+            message.write_bytes(signing_input)
+            return self.run(["pkeyutl", "-sign", "-rawin", "-inkey", str(key), "-in", str(message)])
+
+    def verify_bytes(self, public_key_path, signing_input, signature):
+        with tempfile.TemporaryDirectory(prefix="massdb-license-") as directory:
+            key = self.key_material(public_key_path, directory, private=False)
+            message = Path(directory) / "signing-input"
+            signature_file = Path(directory) / "signature"
+            message.write_bytes(signing_input)
+            signature_file.write_bytes(signature)
+            self.run(["pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(key),
+                      "-in", str(message), "-sigfile", str(signature_file)])
 
 
 def _check_outputs(paths):
@@ -316,6 +469,29 @@ def _check_outputs(paths):
         raise IssuerError("Output paths must be distinct")
     if any(os.path.lexists(path) for path in paths):
         raise IssuerError("An output already exists; no existing file will be overwritten")
+
+
+def _write_exclusive(destination, data, mode):
+    """Create destination atomically without hardlinks (compatible with FAT32/exFAT and FUSE)."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(destination, flags, mode)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            try:
+                os.fchmod(stream.fileno(), mode)
+            except OSError as exc:
+                if exc.errno not in (errno.EPERM, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
+                    raise
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+            return os.fstat(stream.fileno())
+    except BaseException:
+        try:
+            os.unlink(destination)
+        except OSError:
+            pass
+        raise
 
 
 def _publish(outputs):
@@ -329,15 +505,28 @@ def _publish(outputs):
             try:
                 descriptor, staged = tempfile.mkstemp(prefix=".license-", dir=destination.parent)
                 with os.fdopen(descriptor, "wb") as stream:
-                    os.fchmod(stream.fileno(), mode)
+                    try:
+                        os.fchmod(stream.fileno(), mode)
+                    except OSError as exc:
+                        if exc.errno not in (errno.EPERM, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
+                            raise
                     stream.write(data)
                     stream.flush()
                     os.fsync(stream.fileno())
-                os.link(staged, destination)
-                published.append((destination, os.stat(staged)))
+                try:
+                    os.link(staged, destination)
+                    published.append((destination, os.stat(staged)))
+                except OSError as exc:
+                    if exc.errno not in _HARDLINK_UNSUPPORTED_ERRNOS or os.path.lexists(destination):
+                        raise
+                    created_stat = _write_exclusive(destination, data, mode)
+                    published.append((destination, created_stat))
             finally:
                 if staged is not None:
-                    os.unlink(staged)
+                    try:
+                        os.unlink(staged)
+                    except OSError:
+                        pass
     except OSError:
         for destination, original in reversed(published):
             try:
@@ -351,12 +540,8 @@ def _publish(outputs):
 
 def generate_keys(openssl, private_key, public_key):
     _check_outputs([private_key, public_key])
-    with tempfile.TemporaryDirectory(prefix="massdb-license-") as directory:
-        private = Path(directory) / "generated-private.pem"
-        openssl.run(["genpkey", "-algorithm", "ED25519", "-out", str(private)])
-        private.chmod(0o600)
-        public = openssl.run(["pkey", "-in", str(private), "-pubout"])
-        _publish([(private_key, private.read_bytes(), 0o600), (public_key, public, 0o644)])
+    private_pem, public_pem = openssl.generate_keypair()
+    _publish([(private_key, private_pem, 0o600), (public_key, public_pem, 0o644)])
     return {"status": "KEY_PAIR_CREATED"}
 
 
@@ -367,11 +552,7 @@ def _sign_claims(openssl, claims, private_key, kid, output, document_type, maxim
     signing_input = (_encode(_json_bytes(header)) + "." + _encode(_json_bytes(claims))).encode("ascii")
     if len(signing_input) + 87 > maximum:
         raise IssuerError("Resulting signed document would exceed its size limit")
-    with tempfile.TemporaryDirectory(prefix="massdb-license-") as directory:
-        key = openssl.key_material(private_key, directory, private=True)
-        message = Path(directory) / "signing-input"
-        message.write_bytes(signing_input)
-        signature = openssl.run(["pkeyutl", "-sign", "-rawin", "-inkey", str(key), "-in", str(message)])
+    signature = openssl.sign_bytes(private_key, signing_input)
     if len(signature) != 64:
         raise IssuerError("Unexpected Ed25519 signature size")
     certificate = signing_input + b"." + _encode(signature).encode("ascii")
@@ -379,17 +560,26 @@ def _sign_claims(openssl, claims, private_key, kid, output, document_type, maxim
     return {"status": "SIGNED", "kid": kid, "sha256": hashlib.sha256(certificate).hexdigest()}
 
 
+_JWS_SPECS = {
+    parse_certificate: ("massdb-license+jws", validate_claims, MAX_CERTIFICATE_BYTES),
+    parse_repair: ("massdb-license-clock-repair+jws", validate_repair, MAX_REPAIR_BYTES),
+}
+
+
 def _verify_signature(openssl, data, public_key, kid, parser=parse_certificate):
-    claims, signing_input, signature = parser(data, kid)
-    with tempfile.TemporaryDirectory(prefix="massdb-license-") as directory:
-        key = openssl.key_material(public_key, directory)
-        message = Path(directory) / "signing-input"
-        signature_file = Path(directory) / "signature"
-        message.write_bytes(signing_input)
-        signature_file.write_bytes(signature)
-        openssl.run(["pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(key),
-                     "-in", str(message), "-sigfile", str(signature_file)])
-    return claims
+    spec = _JWS_SPECS.get(parser)
+    if spec is None:
+        # Fallback for custom parsers passed directly by callers.
+        claims, signing_input, signature = parser(data, kid)
+        openssl.verify_bytes(public_key, signing_input, signature)
+        return claims
+    expected_type, validator, maximum = spec
+    payload_segment, signing_input, signature = _parse_jws_envelope(
+        data, kid, expected_type, maximum
+    )
+    # Cryptographically authenticate the compact JWS before decoding/parsing its payload JSON.
+    openssl.verify_bytes(public_key, signing_input, signature)
+    return validator(parse_json(_decode(payload_segment)))
 
 
 def _now(at):
@@ -532,6 +722,9 @@ def parse_signed_trust(data, expected_kid):
     return _parse_jws(data, expected_kid, "massdb-trust+jws", validate_signed_trust, MAX_CERTIFICATE_BYTES)
 
 
+_JWS_SPECS[parse_signed_trust] = ("massdb-trust+jws", validate_signed_trust, MAX_CERTIFICATE_BYTES)
+
+
 def trust_sign(openssl, manifest_path, private_key, kid, sequence, output, at=None):
     """Sign a plain trust manifest with the issuer's trust key so FEs accept its keys (R1 of the 2026-10-22 review)."""
     manifest = validate_trust_manifest(parse_json(read_bounded(manifest_path, MAX_CERTIFICATE_BYTES)))
@@ -555,9 +748,7 @@ def export_trust(openssl, public_key, kid, purpose, output, existing=None):
     entries = []
     if existing is not None:
         entries = validate_trust_manifest(parse_json(read_bounded(existing, MAX_CERTIFICATE_BYTES)))["keys"]
-    with tempfile.TemporaryDirectory(prefix="massdb-license-") as directory:
-        key = openssl.key_material(public_key, directory)
-        public = openssl.run(["pkey", "-pubin", "-in", str(key), "-pubout", "-outform", "DER"])
+    public = openssl.public_spki_der(public_key)
     manifest = validate_trust_manifest({"schema_version": 1,
                                        "keys": [*entries, {"kid": kid, "purpose": purpose,
                                                           "public_key_spki": _encode(public)}]})
@@ -640,9 +831,21 @@ def _add_verification_arguments(command):
     command.add_argument("--at", type=_epoch_argument, help="Verification time as UTC integer epoch seconds")
 
 
+def _select_backend(backend_name, openssl_path):
+    if backend_name == "cryptography":
+        return CryptographyBackend()
+    if backend_name == "openssl" or openssl_path is not None:
+        return OpenSsl(openssl_path or "openssl")
+    if _HAS_CRYPTOGRAPHY:
+        return CryptographyBackend()
+    return OpenSsl("openssl")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--openssl", default="openssl", help="OpenSSL 3 executable (prefer an absolute path)")
+    parser.add_argument("--openssl", default=None, help="OpenSSL 3+ executable (prefer an absolute path)")
+    parser.add_argument("--backend", choices=("auto", "openssl", "cryptography"), default="auto",
+                        help="Ed25519 crypto backend (default: auto; explicit --openssl selects openssl)")
     commands = parser.add_subparsers(dest="command", required=True)
     keygen = commands.add_parser("keygen", help="Explicitly generate an Ed25519 key pair")
     keygen.add_argument("--private-key", required=True)
@@ -702,7 +905,7 @@ def main(argv=None):
                                     args.not_before, args.expires_at, args.feature,
                                     args.max_fe_nodes, args.max_be_nodes)
         else:
-            openssl = OpenSsl(args.openssl)
+            openssl = _select_backend(args.backend, args.openssl)
         if args.command == "keygen":
             result = generate_keys(openssl, args.private_key, args.public_key)
         elif args.command == "sign":

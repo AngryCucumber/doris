@@ -189,7 +189,8 @@ def validate_loaded(result, artifact, jars):
     classes = result.get("loaded_classes")
     expected = {"org.apache.doris.massdb.license." + name: artifact for name in
                 ("LicenseTrustStore", "LicenseTrustStore$Purpose", "LicenseException",
-                 "LicenseText", "LicenseDocument", "LicenseErrorCode", "LicenseVerifier", "LicenseClockRepairVerifier")}
+                 "LicenseText", "LicenseCodec", "LicenseDocument", "LicenseErrorCode",
+                 "LicenseVerifier", "LicenseClockRepairVerifier")}
     expected.update({"com.fasterxml.jackson.databind.ObjectMapper": jars["jackson-databind"],
                      "com.fasterxml.jackson.core.JsonFactory": jars["jackson-core"]})
     require(isinstance(classes, dict) and set(classes) == set(expected), "Loaded class inventory differs")

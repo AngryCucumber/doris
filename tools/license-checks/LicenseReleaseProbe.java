@@ -104,7 +104,7 @@ public final class LicenseReleaseProbe {
         }
         result.put("ed25519_provider", Signature.getInstance("Ed25519").getProvider().toString());
         Map<String, Object> classes = new LinkedHashMap<>();
-        for (String name : new String[] {"LicenseText", "LicenseVerifier", "LicenseTrustStore",
+        for (String name : new String[] {"LicenseText", "LicenseCodec", "LicenseVerifier", "LicenseTrustStore",
                 "LicenseClockRepairVerifier"}) {
             String resource = "org/apache/doris/massdb/license/" + name + ".class";
             byte[] bytes;

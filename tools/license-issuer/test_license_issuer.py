@@ -9,6 +9,7 @@
 """Protocol tests using temporary random keys and public RFC test keys, never production keys."""
 
 import base64
+import errno
 import hashlib
 import importlib.util
 import json
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 SPEC = importlib.util.spec_from_file_location("license_issuer", Path(__file__).with_name("license_issuer.py"))
@@ -663,6 +665,85 @@ class LicenseIssuerTest(unittest.TestCase):
         result = run("repair-verify", "--certificate", repair, "--challenge", challenge_file,
                      "--public-key", self.public, "--kid", "repair-key", "--at", "1767225600")
         self.assertEqual("VALID", result["time_status"])
+
+    def test_publish_falls_back_to_exclusive_open_when_hardlinks_are_unsupported(self):
+        out_a = self.root / "fat-a.bin"
+        out_b = self.root / "fat-b.bin"
+        with mock.patch.object(issuer.os, "link", side_effect=OSError(errno.EPERM, "Operation not permitted")):
+            issuer._publish([(out_a, b"alpha", 0o600), (out_b, b"beta", 0o644)])
+            self.assertEqual(b"alpha", out_a.read_bytes())
+            self.assertEqual(b"beta", out_b.read_bytes())
+            self.assertEqual(0o600, stat.S_IMODE(out_a.stat().st_mode))
+            self.assertEqual(0o644, stat.S_IMODE(out_b.stat().st_mode))
+            # Existing file is never overwritten even under the fallback path.
+            with self.assertRaises(issuer.IssuerError):
+                issuer._publish([(out_a, b"replaced", 0o600)])
+            self.assertEqual(b"alpha", out_a.read_bytes())
+            # Multi-file rollback cleans up already-created outputs on failure.
+            rollback_first = self.root / "fat-rollback-1.bin"
+            with self.assertRaises(issuer.IssuerError):
+                issuer._publish([(rollback_first, b"part1", 0o600),
+                                 (self.root / "missing-dir" / "part2.bin", b"part2", 0o600)])
+            self.assertFalse(rollback_first.exists())
+            self.assertEqual([], list(self.root.glob(".license-*")))
+
+    def test_verify_authenticates_signature_before_parsing_payload_json(self):
+        header = b64(b'{"alg":"Ed25519","typ":"massdb-license+jws","kid":"test-key"}')
+        bad_payload = b64(b"not-valid-json-at-all{{{")
+        bad_sig = b64(bytes(64))
+        forged = (header + "." + bad_payload + "." + bad_sig).encode("ascii")
+        self.certificate.write_bytes(forged)
+        parse_calls = []
+        real_parse_json = issuer.parse_json
+
+        def spy_parse_json(raw):
+            parse_calls.append(raw)
+            return real_parse_json(raw)
+
+        with mock.patch.object(issuer, "parse_json", side_effect=spy_parse_json):
+            with self.assertRaises(issuer.IssuerError):
+                self.verify()
+        # Only the JWS header should have been parsed; payload JSON must never be parsed on invalid signature.
+        self.assertEqual(1, len(parse_calls))
+        self.assertIn(b'"alg":"Ed25519"', parse_calls[0])
+
+    def test_crlf_pem_keys_and_single_openssl_invocation_per_operation(self):
+        crlf_private = self.root / "crlf-private.pem"
+        crlf_public = self.root / "crlf-public.pem"
+        crlf_private.write_bytes(self.private.read_bytes().replace(b"\n", b"\r\n"))
+        crlf_public.write_bytes(self.public.read_bytes().replace(b"\n", b"\r\n"))
+        crlf_private.chmod(0o600)
+
+        calls = []
+        real_run = self.openssl.run
+
+        def count_run(args):
+            calls.append(args[0])
+            return real_run(args)
+
+        with mock.patch.object(self.openssl, "run", side_effect=count_run):
+            issuer.export_trust(self.openssl, crlf_public, "crlf-key", "license", self.root / "crlf-trust.json")
+            self.assertEqual([], calls, "export_trust should validate standard Ed25519 SPKI without spawning openssl")
+            issuer.sign(self.openssl, self.claims_file, crlf_private, "crlf-key", self.certificate)
+            self.assertEqual(["pkeyutl"], calls, "sign should invoke openssl only once for standard Ed25519 PKCS8")
+            calls.clear()
+            verified = issuer.verify(self.openssl, self.certificate, crlf_public, "crlf-key", at=1700000100)
+            self.assertTrue(verified["signature_valid"])
+            self.assertEqual(["pkeyutl"], calls, "verify should invoke openssl only once for standard Ed25519 SPKI")
+
+        # Trailing garbage or multiple PEM blocks must still be rejected.
+        trailing = self.root / "trailing.pem"
+        trailing.write_bytes(self.public.read_bytes() + b"extra-garbage\n")
+        with self.assertRaises(issuer.IssuerError):
+            issuer.export_trust(self.openssl, trailing, "bad-key", "license", self.root / "bad-trust.json")
+
+    def test_openssl_accepts_version_3_and_newer_and_rejects_older(self):
+        with mock.patch.object(issuer.OpenSsl, "run", return_value=b"OpenSSL 4.0.0 1 Jan 2027\n"):
+            backend = issuer.OpenSsl("/fake/openssl4")
+            self.assertEqual("/fake/openssl4", backend.executable)
+        with mock.patch.object(issuer.OpenSsl, "run", return_value=b"OpenSSL 1.1.1w 11 Sep 2023\n"):
+            with self.assertRaises(issuer.IssuerError):
+                issuer.OpenSsl("/fake/openssl1")
 
 
 class LicenseFixedVectorTest(unittest.TestCase):

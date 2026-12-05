@@ -16,6 +16,7 @@
     "tools/backup-restore/massdb_backup.sh",
     "tools/backup-restore/test_massdb_backup.sh",
     "tools/fe-stall-collect.sh",
+    "tools/test_fe_stall_collect.sh",
     "tools/fe-thread-dump-summary.py",
     "fe/fe-core/src/main/java/org/apache/doris/massdb/license/LicenseDocument.java",
     "fe/fe-core/src/main/java/org/apache/doris/massdb/license/LicenseErrorCode.java",

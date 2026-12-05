@@ -28,8 +28,8 @@ HERE = Path(__file__).resolve().parent
 ISSUER = ROOT / "tools/license-issuer/license_issuer.py"
 SOURCES = ROOT / "fe/fe-core/src/main/java/org/apache/doris/massdb/license"
 PROBE = HERE / "LicenseReleaseProbe.java"
-COMPILE_NAMES = ("LicenseText", "LicenseDocument", "LicenseErrorCode", "LicenseException", "LicenseVerifier",
-                 "LicenseTrustStore", "LicenseRepairException", "LicenseClockRepairVerifier")
+COMPILE_NAMES = ("LicenseText", "LicenseCodec", "LicenseDocument", "LicenseErrorCode", "LicenseException",
+                 "LicenseVerifier", "LicenseTrustStore", "LicenseRepairException", "LicenseClockRepairVerifier")
 DEPLOYMENT = "003aaf16-b828-455a-8ce2-1bd393572102"
 AT = 1_900_000_000
 

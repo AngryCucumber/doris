@@ -612,7 +612,8 @@ public class LicenseController extends RestBaseController {
         if ((status == 200 || status == 202) && body.get("committed_version") instanceof Number
                 && ((Number) body.get("committed_version")).longValue() > 0) {
             long version = ((Number) body.get("committed_version")).longValue();
-            long applied = LicenseCodec.awaitAppliedVersion(env.getLicenseManager(), version, 5000, 10);
+            long applied = LicenseCodec.awaitAppliedVersion(
+                    env.getLicenseManager()::getAppliedVersion, version, 5000, 10);
             LicenseManagementResult result = new LicenseManagementResult(status, body)
                     .withLocalAppliedVersion(applied);
             return response(result.getHttpStatus(), result.getBody(), retryAfter);

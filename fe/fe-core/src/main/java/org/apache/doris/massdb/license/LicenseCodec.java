@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 /** Shared strict JSON, canonical Base64URL, Ed25519 JWS, SHA-256, and bounded I/O helpers for FE licensing. */
 final class LicenseCodec {
@@ -258,10 +259,10 @@ final class LicenseCodec {
         return output.toByteArray();
     }
 
-    static long awaitAppliedVersion(LicenseManager manager, long committedVersion, long timeoutMillis,
+    static long awaitAppliedVersion(LongSupplier appliedVersion, long committedVersion, long timeoutMillis,
             long pollMillis) {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
-        long applied = manager.getAppliedVersion();
+        long applied = appliedVersion.getAsLong();
         while (applied < committedVersion && System.nanoTime() - deadline < 0) {
             try {
                 TimeUnit.MILLISECONDS.sleep(pollMillis);
@@ -269,7 +270,7 @@ final class LicenseCodec {
                 Thread.currentThread().interrupt();
                 break;
             }
-            applied = manager.getAppliedVersion();
+            applied = appliedVersion.getAsLong();
         }
         return applied;
     }

@@ -136,7 +136,8 @@ class PublicTrustReviewTest(unittest.TestCase):
                      for name in ("fe", "jackson-core", "jackson-databind", "jackson-annotations")}
         names = {"org.apache.doris.massdb.license." + name: "fe" for name in
                  ("LicenseTrustStore", "LicenseTrustStore$Purpose", "LicenseException",
-                  "LicenseText", "LicenseDocument", "LicenseErrorCode", "LicenseVerifier", "LicenseClockRepairVerifier")}
+                  "LicenseText", "LicenseCodec", "LicenseDocument", "LicenseErrorCode",
+                  "LicenseVerifier", "LicenseClockRepairVerifier")}
         names.update({"com.fasterxml.jackson.core.JsonFactory": "jackson-core",
                       "com.fasterxml.jackson.databind.ObjectMapper": "jackson-databind"})
         entries = {}

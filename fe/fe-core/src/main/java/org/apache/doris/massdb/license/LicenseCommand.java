@@ -133,7 +133,8 @@ public final class LicenseCommand extends ShowCommand implements NeedAuditEncryp
         } catch (NumberFormatException exception) {
             return;
         }
-        long applied = LicenseCodec.awaitAppliedVersion(ctx.getEnv().getLicenseManager(), committed, 5000, 20);
+        long applied = LicenseCodec.awaitAppliedVersion(
+                ctx.getEnv().getLicenseManager()::getAppliedVersion, committed, 5000, 20);
         setValue(result, "applied_version", Long.toString(applied));
         setValue(result, "submission_status", applied >= committed ? "APPLIED" : "COMMITTED");
         setValue(result, "reason", applied >= committed ? "LICENSE_APPLIED" : "LICENSE_COMMITTED_PENDING_APPLY");

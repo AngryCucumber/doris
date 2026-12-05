@@ -4,6 +4,47 @@ MassDB SQL is derived from Apache Doris. Upstream source baseline: `59de8c4c5240
 
 This inventory describes distribution changes, not a claim that all changes are owned by the company. Original Apache and third-party notices remain applicable. It supplements modification notices within editable files; it does not replace those notices.
 
+## Post-4.0.5 Phase 3: offline license issuer, release probes, and FE stall collector hardening (2026-12-05)
+
+Third phase of engineering review remediation hardening offline operational tooling and cross-language verification
+probes (HDFS backup-restore Python 3 rewrite was completed in Phase 1):
+
+- **Offline license issuer & SQL helper** (`tools/license-issuer/{license_issuer.py,license_sql_import.py,test_license_issuer.py,test_license_sql_import.py}`):
+  - `license_issuer.py`: fall back from `os.link` to atomic `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` when publishing
+    onto non-hardlink filesystems (FAT32/exFAT USB drives, FUSE mounts) while preserving no-clobber, symlink refusal,
+    and multi-file rollback; authenticate Ed25519 signatures BEFORE parsing untrusted payload JSON (`_parse_jws_envelope`);
+    normalize CRLF PEM inputs strictly (single block only); accept OpenSSL 3+ (`3.x`, `4.x`, ...); validate standard
+    Ed25519 SPKI/PKCS8 DER in pure Python to eliminate redundant `openssl pkey` subprocesses (`export-trust`: 0 spawns;
+    `sign`/`verify`: 1 spawn); add optional in-process `CryptographyBackend` (`--backend {auto,openssl,cryptography}`).
+  - `license_sql_import.py`: align `--operation clock-repair` byte limit with FE/issuer at 16 KiB while keeping 64 KiB
+    for `import`/`validate`; make `test_license_sql_import.py` runnable from any working directory.
+- **Standalone release & public-trust probes** (`fe/fe-core/src/main/java/org/apache/doris/massdb/license/{LicenseCodec,LicenseCommand,LicenseController}.java`,
+  `tools/license-checks/{verify_release.py,LicenseReleaseProbe.java,LicensePublicTrustProbe.java,review_public_trust.py,test_public_trust_review.py}`):
+  - Decouple `LicenseCodec.awaitAppliedVersion()` via `LongSupplier` so `LicenseCodec` remains zero-Doris-dependency
+    and compiles cleanly inside standalone offline release probes.
+  - Register `LicenseCodec` in `verify_release.py`, `LicenseReleaseProbe.java`, `LicensePublicTrustProbe.java`,
+    `review_public_trust.py`, and `test_public_trust_review.py`.
+- **FE stall evidence collector** (`tools/fe-stall-collect.sh`, `tools/test_fe_stall_collect.sh`,
+  `dist/source-headers.json`, `.licenserc.yaml`):
+  - Default `--jvm` to `jcmd PID Thread.print` (without `-l`) to avoid full-heap ownable-synchronizer safepoint pauses
+    on an already stalled FE; add explicit opt-in `--jvm-locks` to append `-l`.
+  - Add `capture_bounded()` piping stdout through `head -c` to enforce real byte limits on `Transfer-Encoding: chunked`
+    `/metrics` (default 16 MiB, `--metrics-max-bytes`) and JVM thread dumps (default 32 MiB, `--jvm-max-bytes`),
+    recording `TRUNCATED` cleanly without masking real errors.
+  - Add HTTPS `/metrics` support (`--https`, `--cacert`, `--insecure-localhost`, fail-closed TLS verification by
+    default) and explicit final `PID_CHECK` comparing before/after `/proc/$PID/stat` `starttime` ticks.
+  - Add `tools/test_fe_stall_collect.sh` integration test suite covering CLI validation, default `Thread.print` vs
+    `--jvm-locks`, chunked HTTP truncation, HTTPS CA/insecure/untrusted modes, and mid-capture PID exit detection.
+- **Validation**:
+  - **Tools & Cross-Language Probes**: `tools/license-issuer/test_license_issuer.py` 32/32 passing,
+    `tools/license-issuer/test_license_sql_import.py` 4/4 passing, `tools/license-checks/test_public_trust_review.py`
+    19/19 passing, `tools/license-checks/verify_release.py` end-to-end Python/Java probe 42/42 passing,
+    `tools/test_fe_stall_collect.sh` 6/6 passing, `tools/backup-restore/test_massdb_backup.py` 10/10 passing.
+  - **FE & Compliance**: `mvn -o checkstyle:check -pl fe-core` 0 violations, 78/78 passing across the 6 `LicenseCodec`
+    caller/verifier suites; `build-support/test_product_notices.py` 35/35 passing;
+    `build-support/check-source-headers.py` clean (`0 pending, 4 independent Apache, 98 company commercial, 140 upstream`);
+    `git diff --check` clean.
+
 ## Post-4.0.5 Phase 2: build/packaging hardening, Web UI refactor, and FE license/HTTP/SQL optimization (2026-12-05)
 
 Second phase of engineering review remediation covering `build-support/`, `docker-compose/`, `ui/`, and FE license /
