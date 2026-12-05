@@ -281,7 +281,7 @@ public final class LicensePersistRecord implements Writable {
             while (names.hasNext()) {
                 String name = names.next();
                 long version = number(versions, name);
-                if (!name.matches("[0-9a-f]{64}") || version < 1 || version > getVersion()) {
+                if (!LicenseText.isHex64(name) || version < 1 || version > getVersion()) {
                     throw invalid();
                 }
             }

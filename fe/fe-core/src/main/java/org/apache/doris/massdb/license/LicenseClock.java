@@ -297,6 +297,7 @@ public final class LicenseClock {
     private volatile boolean committedSuspect;
     private volatile PeerVerdict peerVerdict = PeerVerdict.UNKNOWN;
     private Pending pending;
+    private long pendingGeneration;
 
     public LicenseClock(Facts restored, TimeSource source) {
         this(restored, source, Settings.DEFAULT);
@@ -366,6 +367,7 @@ public final class LicenseClock {
             } else if (pending != null && enforced) {
                 pending.sinceNanos = source.monotonicNanos();
             }
+            pendingGeneration++;
             peerVerdict = PeerVerdict.UNKNOWN;
         }
         this.enforced = enforced;
@@ -386,6 +388,23 @@ public final class LicenseClock {
 
     public void setPeerVerdict(PeerVerdict verdict) {
         this.peerVerdict = Objects.requireNonNull(verdict, "verdict");
+    }
+
+    public synchronized long currentPendingGeneration() {
+        return pendingGeneration;
+    }
+
+    /**
+     * Publishes an asynchronous peer check only if the clock is still enforced and the pending-candidate
+     * generation has not changed since the check started; prevents a stale AGREE from confirming a newer jump.
+     */
+    public synchronized boolean setPeerVerdictIfCurrent(PeerVerdict verdict, long expectedGeneration) {
+        Objects.requireNonNull(verdict, "verdict");
+        if (!enforced || pendingGeneration != expectedGeneration) {
+            return false;
+        }
+        this.peerVerdict = verdict;
+        return true;
     }
 
     public PeerVerdict getPeerVerdict() {
@@ -412,6 +431,13 @@ public final class LicenseClock {
         Anchor current = anchor;
         long trusted = read(current, true);
         return new Reading(trusted, current.facts.clockEpoch, isSuspect());
+    }
+
+    /** Confirmed reading for imports and durable activations, excluding unconfirmed startup boot-clock jumps. */
+    public Reading readConfirmed() {
+        Anchor current = anchor;
+        long confirmed = read(current, false);
+        return new Reading(confirmed, current.facts.clockEpoch, isSuspect());
     }
 
     /**
@@ -454,6 +480,8 @@ public final class LicenseClock {
         if (committed.clockEpoch > old.facts.clockEpoch) {
             // A repair resets the baseline; its corrected time is confirmed by construction.
             pending = null;
+            pendingGeneration++;
+            peerVerdict = PeerVerdict.UNKNOWN;
             anchor = freshAnchor(committed, false);
             return true;
         }
@@ -511,12 +539,17 @@ public final class LicenseClock {
         boolean master = enforced;
         if (!master && pending != null && !pending.startup) {
             pending = null;
+            pendingGeneration++;
         }
         long wallOffset = wall - elapsed;
         if (wallOffset - confirmed < MIN_FORWARD_MILLIS) {
             // Not ahead, or ahead by jitter only: nothing to confirm. A candidate is discarded when taken back.
             boolean discarded = pending != null;
-            pending = null;
+            if (discarded) {
+                pending = null;
+                pendingGeneration++;
+                peerVerdict = PeerVerdict.UNKNOWN;
+            }
             current.admissionOffsetMillis.set(confirmed);
             return discarded ? Event.FORWARD_DISCARDED : Event.NONE;
         }
@@ -525,12 +558,16 @@ public final class LicenseClock {
                 return Event.NONE;
             }
             pending = new Pending(wallOffset, monotonic, false);
+            pendingGeneration++;
+            peerVerdict = PeerVerdict.UNKNOWN;
             return Event.FORWARD_PENDING;
         }
         pending.candidateOffsetMillis = Math.min(pending.candidateOffsetMillis, wallOffset);
         if (pending.candidateOffsetMillis - confirmed < MIN_FORWARD_MILLIS) {
             // What held throughout is nothing: the correction was taken back.
             pending = null;
+            pendingGeneration++;
+            peerVerdict = PeerVerdict.UNKNOWN;
             current.admissionOffsetMillis.set(confirmed);
             return Event.FORWARD_DISCARDED;
         }
@@ -554,6 +591,8 @@ public final class LicenseClock {
         if (verdict == PeerVerdict.AGREE || (due && verdict != PeerVerdict.OUTLIER)) {
             confirm(current, pending.candidateOffsetMillis);
             pending = null;
+            pendingGeneration++;
+            peerVerdict = PeerVerdict.UNKNOWN;
             return Event.FORWARD_CONFIRMED;
         }
         return Event.NONE;
@@ -568,6 +607,8 @@ public final class LicenseClock {
         long before = current.confirmedOffsetMillis.get();
         long after = confirm(current, pending.candidateOffsetMillis);
         pending = null;
+        pendingGeneration++;
+        peerVerdict = PeerVerdict.UNKNOWN;
         return Math.max(0, after - before);
     }
 
@@ -616,8 +657,12 @@ public final class LicenseClock {
             return new Anchor(facts, facts.highWaterMillis, bounded, bounded, after, before, suspect);
         }
         pending = null;
-        // A repair's corrected time is the new confirmed baseline; the wall clock is not consulted for it.
-        long confirmed = startup ? facts.highWaterMillis : Math.max(bounded, facts.highWaterMillis);
+        // A repair on a follower (or with an unpaired sample) anchors strictly on the committed corrected time
+        // so a follower's broken wall clock never enters confirmed time. On the serving master with a tight
+        // sample, anchor on the larger of wall and corrected time to account for offline ticket issuance lag.
+        long confirmed = (startup || !enforced || !paired)
+                ? facts.highWaterMillis
+                : Math.max(bounded, facts.highWaterMillis);
         return new Anchor(facts, confirmed, confirmed, bounded, after, paired ? before : after, suspect);
     }
 

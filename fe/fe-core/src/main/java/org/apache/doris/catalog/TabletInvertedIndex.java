@@ -141,7 +141,7 @@ public class TabletInvertedIndex {
 
     public void tabletReport(long backendId, Map<Long, TTablet> backendTablets,
                              Map<Long, Long> backendPartitionsVersion,
-                             final HashMap<Long, TStorageMedium> storageMediumMap,
+                             final Map<Long, TStorageMedium> storageMediumMap,
                              ListMultimap<Long, Long> tabletSyncMap,
                              ListMultimap<Long, Long> tabletDeleteFromMeta,
                              Set<Long> tabletFoundInMeta,
@@ -189,7 +189,7 @@ public class TabletInvertedIndex {
      */
     private void processTabletReportAsync(long backendId, Map<Long, TTablet> backendTablets,
                                           Map<Long, Long> backendPartitionsVersion,
-                                          HashMap<Long, TStorageMedium> storageMediumMap,
+                                          Map<Long, TStorageMedium> storageMediumMap,
                                           ListMultimap<Long, Long> tabletSyncMap,
                                           ListMultimap<Long, Long> tabletDeleteFromMeta,
                                           Set<Long> tabletFoundInMeta,
@@ -252,7 +252,7 @@ public class TabletInvertedIndex {
      * Process a single tablet entry from backend report
      */
     private void processTabletEntry(long backendId, Map<Long, TTablet> backendTablets,
-                                     HashMap<Long, TStorageMedium> storageMediumMap,
+                                     Map<Long, TStorageMedium> storageMediumMap,
                                      ListMultimap<Long, Long> tabletSyncMap,
                                      ListMultimap<Long, Long> tabletDeleteFromMeta,
                                      Set<Long> tabletFoundInMeta,
@@ -291,7 +291,7 @@ public class TabletInvertedIndex {
      */
     private void processExistingTablet(long backendId, long tabletId, Replica replica,
                                         TabletMeta tabletMeta, TTabletInfo backendTabletInfo,
-                                        HashMap<Long, TStorageMedium> storageMediumMap,
+                                        Map<Long, TStorageMedium> storageMediumMap,
                                         ListMultimap<Long, Long> tabletSyncMap,
                                         ListMultimap<TStorageMedium, Long> tabletMigrationMap,
                                         Map<Long, SetMultimap<Long, TPartitionVersionInfo>> transactionsToPublish,
@@ -429,7 +429,7 @@ public class TabletInvertedIndex {
      */
     private void checkStorageMediumMigration(long tabletId, TabletMeta tabletMeta,
                                               TTabletInfo backendTabletInfo,
-                                              HashMap<Long, TStorageMedium> storageMediumMap,
+                                              Map<Long, TStorageMedium> storageMediumMap,
                                               ListMultimap<TStorageMedium, Long> tabletMigrationMap) {
         if (Config.disable_storage_medium_check) {
             return;

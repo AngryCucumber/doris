@@ -317,6 +317,7 @@ import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -5058,23 +5059,31 @@ public class Env {
     // The map and its build time are published together through one volatile reference, so a
     // reader always sees a consistent (map, buildTime) pair.
     private static class StorageMediumMapCache {
-        final HashMap<Long, TStorageMedium> map;
-        final long buildTimeMs;
+        final Map<Long, TStorageMedium> map;
+        final long buildTimeNanos;
 
-        StorageMediumMapCache(HashMap<Long, TStorageMedium> map, long buildTimeMs) {
+        StorageMediumMapCache(Map<Long, TStorageMedium> map, long buildTimeNanos) {
             this.map = map;
-            this.buildTimeMs = buildTimeMs;
+            this.buildTimeNanos = buildTimeNanos;
         }
     }
 
     private volatile StorageMediumMapCache storageMediumMapCache = null;
     private final Object storageMediumMapBuildLock = new Object();
 
-    public HashMap<Long, TStorageMedium> getPartitionIdToStorageMediumMap() {
-        long cacheValidMs = Config.storage_medium_map_cache_second * 1000L;
+    public void invalidateStorageMediumMapCache() {
+        storageMediumMapCache = null;
+    }
+
+    public Map<Long, TStorageMedium> getPartitionIdToStorageMediumMap() {
+        long cacheValidSec = Config.storage_medium_map_cache_second;
+        if (cacheValidSec <= 0) {
+            storageMediumMapCache = null;
+            return Collections.unmodifiableMap(buildPartitionIdToStorageMediumMap());
+        }
+        long cacheValidNanos = TimeUnit.SECONDS.toNanos(cacheValidSec);
         StorageMediumMapCache cache = storageMediumMapCache;
-        if (cacheValidMs > 0 && cache != null
-                && System.currentTimeMillis() - cache.buildTimeMs < cacheValidMs) {
+        if (cache != null && System.nanoTime() - cache.buildTimeNanos < cacheValidNanos) {
             return cache.map;
         }
 
@@ -5082,13 +5091,13 @@ public class Env {
         // rebuild and the others reuse the result instead of scanning the whole catalog concurrently.
         synchronized (storageMediumMapBuildLock) {
             cache = storageMediumMapCache;
-            if (cacheValidMs > 0 && cache != null
-                    && System.currentTimeMillis() - cache.buildTimeMs < cacheValidMs) {
+            if (cache != null && System.nanoTime() - cache.buildTimeNanos < cacheValidNanos) {
                 return cache.map;
             }
 
-            HashMap<Long, TStorageMedium> storageMediumMap = buildPartitionIdToStorageMediumMap();
-            storageMediumMapCache = new StorageMediumMapCache(storageMediumMap, System.currentTimeMillis());
+            Map<Long, TStorageMedium> storageMediumMap =
+                    Collections.unmodifiableMap(buildPartitionIdToStorageMediumMap());
+            storageMediumMapCache = new StorageMediumMapCache(storageMediumMap, System.nanoTime());
             return storageMediumMap;
         }
     }
@@ -5164,6 +5173,10 @@ public class Env {
                 if (!olapTable.tryWriteLockIfExist(Table.TRY_LOCK_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
                     LOG.warn("try get table {} writelock but failed" + " when checking backend storage medium",
                             table.getName());
+                    // Retain the partition's current SSD medium instead of caching a hole until the next TTL.
+                    for (Long partitionId : tableIdToPartitionIds.get(tableId)) {
+                        storageMediumMap.put(partitionId, TStorageMedium.SSD);
+                    }
                     continue;
                 }
                 Preconditions.checkState(olapTable.isWriteLockHeldByCurrentThread());

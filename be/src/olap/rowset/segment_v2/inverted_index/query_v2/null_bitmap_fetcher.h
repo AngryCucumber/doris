@@ -14,11 +14,13 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Modified for MassDB SQL. See MODIFICATIONS.md for details.
 
 #pragma once
 
 #include <glog/logging.h>
 
+#include <limits>
 #include <memory>
 #include <roaring/roaring.hh>
 #include <string>
@@ -75,7 +77,26 @@ public:
             return nullptr;
         }
 
-        return std::make_shared<roaring::Roaring>(*bitmap_ptr);
+        uint32_t base = resolver->doc_base();
+        uint32_t limit = resolver->doc_limit();
+        if (base == 0 && limit == std::numeric_limits<uint32_t>::max()) {
+            return std::make_shared<roaring::Roaring>(*bitmap_ptr);
+        }
+
+        // Slice global NULL bitmap to [base, base + limit) and shift to local sub-segment doc IDs
+        // so 3VL boolean operators (AND/OR/NOT) evaluate in one consistent coordinate space.
+        auto local = std::make_shared<roaring::Roaring>();
+        uint64_t end = static_cast<uint64_t>(base) + limit;
+        auto it = bitmap_ptr->begin();
+        it.equalorlarger(base);
+        for (; it != bitmap_ptr->end(); ++it) {
+            uint32_t doc = *it;
+            if (static_cast<uint64_t>(doc) >= end) {
+                break;
+            }
+            local->add(doc - base);
+        }
+        return local->isEmpty() ? nullptr : local;
     }
 };
 

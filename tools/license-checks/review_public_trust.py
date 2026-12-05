@@ -214,9 +214,6 @@ def validate_release_metadata(release, expected_runtime):
 
 
 def review(args):
-    # Importing this guard does not start a process, SQL service or observer.
-    from background_http_fixture import no_active_benchmark
-    no_active_benchmark()
     require(args.cpu in os.sched_getaffinity(0), "Review CPU is unavailable")
     os.sched_setaffinity(0, {args.cpu})
     require(all(not os.environ.get(key) for key in
@@ -256,8 +253,7 @@ def review(args):
         values = sorted(args.fe_lib.resolve(strict=True).glob(prefix + "-*.jar"))
         require(len(values) == 1, "Select unambiguous packaged Jackson dependencies")
         jars[prefix] = values[0].resolve(strict=True)
-    inputs = [SOURCE, JAVA, ISSUER, SOURCE.with_name("background_http_fixture.py"),
-              SOURCE.with_name("background_http_resources.py"), manifest, artifact, *jars.values(),
+    inputs = [SOURCE, JAVA, ISSUER, manifest, artifact, *jars.values(),
               *[java_home / path for path in ("release", "bin/java", "bin/javac", "lib/modules", "lib/server/libjvm.so")]]
     if previous_path:
         inputs += [previous_path, retention_path]

@@ -77,7 +77,7 @@ public final class LicenseImportState {
         private final long committedVersion;
 
         public Receipt(String fingerprint, String licenseId, long sequence, long committedVersion) {
-            if (fingerprint == null || !fingerprint.matches("[0-9a-f]{64}")
+            if (!LicenseText.isHex64(fingerprint)
                     || !LicenseText.matches(licenseId, 256, true) || sequence < 1 || committedVersion < 1) {
                 throw new IllegalArgumentException("Invalid license receipt");
             }

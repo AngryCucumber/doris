@@ -9,15 +9,16 @@
 
 ## 环境与配置
 
-- 一台 Linux 调度机，Bash 4.4+、jq 1.6+、GNU coreutils、系统时区数据库、MySQL 命令行客户端和
-  Hadoop 的 `hdfs dfs`。备份、恢复和测试脚本均为 `.sh`，不需要 Python。
+- 一台 Linux 调度机，Python 3.9+（仅使用标准库，无需 `jq` 或第三方包）、系统时区数据库、MySQL 命令行客户端和
+  Hadoop 的 `hdfs dfs`。主程序为 `massdb_backup.py`，`massdb_backup.sh` 作为兼容包装脚本保留原有调用方式。
 - 调度机能连接当前 master FE 的查询端口及 HDFS；**配置直接连接 master FE，不能配置随机分发的负载均衡地址**。
   主从切换后更新配置再重试。脚本检查元数据读取时连接的 FE 是否为 master。
 - 使用专用数据库运维账号。脚本查询 `SHOW CREATE REPOSITORY` 和 `SHOW PROC`，本版本需要 ADMIN 权限；
   账号凭据保存在调度机的 0600 文件中，不写入脚本或命令行。该脚本本身不需要 root 身份运行。
 - FE、BE 和调度机均已配置可访问同一个 HDFS namespace 的身份与网络。
   Kerberos 环境由现有运维流程维护有效票据，脚本不登录或续期。
-- 一个数据库使用一个专用 repository。备份和恢复同库串行，脚本也在 HDFS 上加互斥锁。
+- 一个数据库使用一个专用 repository。写操作（`backup`/`restore`/`prune`/`pin`/`unpin`）在 HDFS 上加带 fencing token
+  的互斥锁并在释放时使用 `-skipTrash` 清理；只读 `list` 不争抢写锁，可在备份期间随时查看。
   不要让其他工具同时修改这个 repository 的备份文件。
 
 先在 MassDB SQL 中创建仓库，替换 HDFS 地址和身份。以下是非 Kerberos 示例：
@@ -86,8 +87,8 @@ JSON 的 `timezone` 决定保留期日界线，不改变 cron 的调度时区。
 bash /opt/massdb-backup/massdb_backup.sh --config /etc/massdb-backup/config.json backup --reuse-unchanged --quiesced
 ```
 
-首次仍会全备，之后比较表 ID、原始建表语句、索引 ID/SchemaVersion/SchemaHash、
-分区 ID/VisibleVersion，以及数据库版本。未变化且之前在停写窗口中完成的表可以复用；变化表重新全备。
+首次仍会全备，之后比较表 ID、原始建表语句、索引 ID/SchemaVersion/SchemaHash、`BUILD INDEX` 完成记录、
+分区 ID/VisibleVersion/副本数/存储介质/冷却时间/Buckets 等分区属性，以及引擎与集群版本。未变化且之前在停写窗口中完成的表可以复用；变化表重新全备。
 普通在线全备记录不会被直接当作可复用记录，启用此模式的第一轮会重新建立基线。
 底层文件 compaction 不直接触发逻辑数据版本变化，脚本不按文件修改时间或行数判断变更。
 
@@ -112,8 +113,9 @@ bash /opt/massdb-backup/massdb_backup.sh --config /etc/massdb-backup/config.json
 ```
 
 按配置时区保留今天及前 29 个自然日的完整恢复点；同一天重跑产生独立恢复点。
-恢复点日期以该轮开始时间计。最近一次完整恢复点永远保留，距离其完成已超过 36 小时则拒绝实际清理。
-失败的日期不会补造一个成功恢复点。
+恢复点日期以该轮开始时间计。最近一次完整恢复点永远保留，距离其完成已超过 36 小时则默认拒绝实际清理
+（若因 HDFS 满盘导致超期阻塞，人工核实后可显式追加 `--force-stale` 解除死锁；追加 `--gc-orphans` 可同时回收历史异常中断残留的本策略孤儿快照目录）。
+批量删除每次合并至多 50–100 个路径，避免逐条启动 Hadoop JVM。
 
 清理只操作该工具记录且拥有的快照：没有保留恢复点或 pin 引用、且备份记录也已超过保留期才回收。
 先删除过期清单，再删除失去引用的物理快照和记录，失败后可重试。
@@ -137,7 +139,9 @@ bash /opt/massdb-backup/massdb_backup.sh --config /etc/massdb-backup/config.json
 目标表必须不存在。只有新的 `RESTORE` 作业真正 `FINISHED`、新表为 NORMAL 状态后，才输出：
 
 - `orders_restore_20261012.backup-ddl.sql`：备份时记录的建表语句，供核对。
-- `orders_restore_20261012.swap.sql`：`ALTER TABLE ... REPLACE WITH TABLE ... PROPERTIES ('swap'='true')`。
+- `orders_restore_20261012.swap.sql`：`ALTER TABLE ... REPLACE WITH TABLE ... PROPERTIES ('swap'='true')`，以及按原表 DDL 自动生成的动态分区交接、Colocate 组重挂、Routine Load 重建提示与 `ANALYZE TABLE` 统计重建语句。
+
+恢复目标副本数默认跟随备份；若集群缩容或资源标签变更，可显式追加 `--no-reserve-replica`。
 
 校验恢复表的字段、索引、分区、关键业务汇总和抽样数据；确认应用兼容旧结构。
 切换前暂停原表写入及 DDL、排空在途导入，再通过 MySQL 客户端执行生成的 `swap.sql`。

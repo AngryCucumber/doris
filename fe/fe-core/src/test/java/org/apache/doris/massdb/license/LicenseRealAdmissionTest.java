@@ -73,6 +73,15 @@ class LicenseRealAdmissionTest extends TestWithFeService {
         }
     }
 
+    @Test
+    void backupSnapshotIsDeniedWhenLicenseExpired() throws Exception {
+        mockStatus();
+        status = LicenseQueryStatus.EXPIRED;
+        IllegalStateException denied = Assertions.assertThrows(IllegalStateException.class,
+                () -> executeSql("backup snapshot lic.snap_denied to dummy_repo on (t1)"));
+        Assertions.assertTrue(denied.getMessage().contains("LICENSE_EXPIRED"), denied.getMessage());
+    }
+
     /** Only the status is forced; the guard, the classification and the commands stay real. */
     private static void mockStatus() {
         new MockUp<LicenseManager>() {

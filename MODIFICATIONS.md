@@ -4,6 +4,84 @@ MassDB SQL is derived from Apache Doris. Upstream source baseline: `59de8c4c5240
 
 This inventory describes distribution changes, not a claim that all changes are owned by the company. Original Apache and third-party notices remain applicable. It supplements modification notices within editable files; it does not replace those notices.
 
+## Post-4.0.5 review remediation, benchmark cleanup, and Python HDFS backup rewrite (2026-12-05)
+
+Follow-up engineering review remediation across the post-4.0.5 additions:
+
+- **FE License P0/concurrency/security fixes** (`LicenseClock.java`, `LicenseManager.java`, `LicenseController.java`,
+  `LicenseText.java`, `LicensePersistRecord.java`, `LicenseImportState.java`, `LicenseClockRepair.java`,
+  `LicenseSqlRedactor.java`, `BackupCommand.java`, `HttpToHttpsJettyConfig.java`):
+  - `LicenseClock.freshAnchor`: a clock repair on a follower (or with an unpaired sample) now anchors strictly on
+    `facts.highWaterMillis` so a follower's broken local wall clock never enters confirmed time; add `readConfirmed()`
+    and `pendingGeneration` fencing (`setPeerVerdictIfCurrent`) so stale async peer `AGREE` verdicts cannot confirm
+    a newer lone wall-clock jump.
+  - `LicenseManager`: `context()` uses `clock.readConfirmed()` so an unconfirmed startup boot-clock jump cannot
+    prematurely activate a future pending renewal; `apply()` clears `uncertainCommit` / `committedPendingApply` when
+    superseded by a same-or-higher committed version or deployment reset; `persist()` only sets `committedPendingApply`
+    when local `replay()` fails (eliminating transient 503 readiness flicker on healthy commits/watermarks);
+    synchronize `onMasterStart()` / `onNonMaster()`, reset `suspectSinceNanos` on role/deployment changes, and publish
+    `snapshot` + `clock` atomically via `PublishedState`.
+  - `LicenseText.isHex64`: allocation-free SHA-256 hex check replacing repeated `String.matches("[0-9a-f]{64}")`
+    regex compilations in `LicensePersistRecord`, `LicenseImportState` and `LicenseClockRepair`.
+  - `LicenseSqlRedactor`: recognize `ADMIN CONFIRM LICENSE CLOCK` in `managementPrefix()`.
+  - `BackupCommand`: enforce `LicenseQueryGuard.checkProtectedRead()` before dispatching `BACKUP SNAPSHOT`.
+  - `HttpToHttpsJettyConfig` & `LicenseController`: enforce `Transport.SECURE` on `POST /api/*` and `PUT /api/*` when
+    `enable_https = true`, and reject plaintext HTTP requests inside `LicenseController` with `403 HTTPS_REQUIRED`.
+- **FE ReportHandler, StorageMediumMapCache, Cloud & JDBC fixes** (`ReportHandler.java`, `Env.java`,
+  `TabletInvertedIndex.java`, `TabletMeta.java`, `Alter.java`, `CloudSystemInfoService.java`,
+  `MySQLJdbcExecutor.java`, `JdbcMySQLClient.java`):
+  - `ReportHandler`: enqueue via non-interruptible `offer()` before writing `reportTasks` (preventing permanent
+    `(beId, reportType)` starvation on interrupted Thrift threads), use `Math.floorMod`, use O(1)
+    `getAllClusterBackendsNoException().size()`, and prevent stale out-of-order `TABLET` reports from overwriting newer
+    queued report versions.
+  - `Env.StorageMediumMapCache`, `TabletInvertedIndex`, `TabletMeta`, `Alter`: switch TTL tracking from wall-clock
+    `System.currentTimeMillis()` to monotonic `System.nanoTime()`, return unmodifiable `Map`, preserve SSD medium on
+    write-lock timeout instead of caching holes, invalidate cache on `Alter` partition data-property updates, avoid
+    caching when disabled, and mark `TabletMeta.storageMedium` `volatile`.
+  - `CloudSystemInfoService`: fix `int` subtraction overflow in backend sorting using `Comparator.comparingLong`.
+  - `MySQLJdbcExecutor` & `JdbcMySQLClient`: switch `ARRAY_DATETIME_FORMATTER` from `yyyy` to proleptic `uuuu` so
+    valid Doris `MIN_DATETIME_V2` (`0000-01-01 00:00:00`) parses cleanly; replace O(depth) `fromJson -> toJson` nested
+    array re-serialization and per-row `TypeToken` allocation with a single-pass streaming `JsonReader` decoder (adding
+    `VARBINARY` support); harden `dorisTypeToDoris()` for bare `ARRAY`, unsupported array element types, single-arg
+    `DECIMAL(p)`, wildcard `DECIMAL(*,*)` and parenthesis slicing.
+- **BE horizontal compaction & multi-segment `search()` 3VL fixes** (`be/src/olap/compaction.cpp`,
+  `be/src/vec/functions/function_search.cpp`, `be/src/olap/rowset/segment_v2/inverted_index/query_v2/{scorer.h,null_bitmap_fetcher.h,collect/multi_segment_util.h,collect/doc_set_collector.{h,cpp}}`):
+  - Restrict `CloudCompactionMixin::construct_output_rowset_writer` inverted-index compaction to `_is_vertical`,
+    matching `CompactionMixin`.
+  - Slice and shift global NULL bitmaps into each sub-segment's `[0, maxDoc)` coordinate space via
+    `SubSegmentNullBitmapResolver` and `FieldNullBitmapFetcher`, collect 3VL NULL bitmaps in the same pass after
+    iterating scorers to completion in `collect_multi_segment_doc_set` (and after advancing scorers in the `top_k` path),
+    shift local NULL docs back by `+ seg_base`, fix `find_segmented_reader` early `nullptr` return, and enforce
+    runtime topology validation instead of `DCHECK`-only checks.
+- **FE thread dump summary & obsolete benchmark cleanup** (`tools/fe-thread-dump-summary.py`, `tools/license-checks/`):
+  - `tools/fe-thread-dump-summary.py`: preserve and highlight `Found .*Java-level deadlock` sections instead of
+    discarding them after `JNI global ref`, support JDK 19+/21 decimal `nid`, run `FOCUS` regexes once per unique
+    stack group, and restrict `--lock` matching to lock/monitor addresses instead of `tid`/`nid`/stack pointers.
+  - Delete 143 obsolete one-off P0–P4 benchmark files from `tools/license-checks/` (keeping the 5 reusable release and
+    public-trust verification scripts and updating `review_public_trust.py`, `README.md`, `dist/source-headers.json`,
+    and `.licenserc.yaml`).
+- **HDFS backup-restore tool rewritten in Python 3 stdlib** (`tools/backup-restore/{massdb_backup.py,massdb_backup.sh,test_massdb_backup.py,test_massdb_backup.sh,README.md}`):
+  - Replace the Bash/`jq` implementation with `massdb_backup.py` (keeping `massdb_backup.sh` as a thin compatibility
+    wrapper), eliminating Linux 128 KiB `ARG_MAX` crashes, `O(N^2)` `jq` loops, and unbatched HDFS/MySQL subprocess
+    storms; add lock fencing tokens and `-skipTrash` lock cleanup, lock-free read-only `list`, partition-property and
+    `BUILD INDEX` change detection for `--reuse-unchanged --quiesced`, batched deletions with `--force-stale` and
+    `--gc-orphans`, `--no-reserve-replica`, and post-swap handoff SQL (dynamic partition, colocate, stats, Routine Load
+    guidance).
+- **Validation**:
+  - **FE**: Checkstyle 0 violations (`fe-core`, `jdbc-scanner`); unit tests 409/409 passing across `License*Test`,
+    `HttpsStartupTest`, and `ReportHandlerTest`, plus `LicenseRealAdmissionTest` 3/3 passing including the new
+    `backupSnapshotIsDeniedWhenLicenseExpired` test; direct runtime probe of compiled `MySQLJdbcExecutor` &
+    `JdbcMySQLClient` fixes passing.
+  - **BE**: full `ASAN_UT` build (`clang++ 20.1.7`, `/var/local/thirdparty` Thrift 0.16.0) compiled and linked cleanly;
+    304/304 GTests passing across 19 suites with zero ASAN/LSAN leaks: `FunctionSearchTest` 71/71 (including new
+    `TestMultiSegment3VLNullSemantics` and `TestMultiSegmentIncompatibleTopologyRejected`), 12 `query_v2` suites +
+    4 compaction suites (`CloudCompactionTest`, `VerticalCompactionTest`, `TestBaseCompaction`,
+    `CumulativeCompactionTest`) (278/278 combined with `FunctionSearchTest`), plus `CloudIndexChangeCompactionTest` 3/3
+    and `IndexCompactionTest` 23/23; `clang-format --dry-run --Werror` clean across all 8 modified C++ files.
+  - **Tools & Headers**: `tools/license-checks` 19/19 passing, `tools/backup-restore` 10/10 passing,
+    `tools/fe-thread-dump-summary.py` deadlock/JDK-21/lock self-check passing, and
+    `build-support/check-source-headers.py` clean (`0 pending`).
+
 ## License page: plain wording for the deployment, clock, certificate check and import result cards (2026-11-11)
 
 Requested on 2026-11-11: the cards spoke in implementation terms (部署标识, 时钟代次, 同伴墙钟判定, 本机执行拒绝,

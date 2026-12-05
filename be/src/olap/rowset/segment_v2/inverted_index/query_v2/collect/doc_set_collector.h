@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Modified for MassDB SQL. See MODIFICATIONS.md for details.
 
 #pragma once
 
@@ -28,6 +29,7 @@ namespace doris::segment_v2::inverted_index::query_v2 {
 void collect_multi_segment_doc_set(const WeightPtr& weight, const QueryExecutionContext& context,
                                    const std::string& binding_key,
                                    const std::shared_ptr<roaring::Roaring>& roaring,
-                                   const CollectionSimilarityPtr& similarity, bool enable_scoring);
+                                   const CollectionSimilarityPtr& similarity, bool enable_scoring,
+                                   const std::shared_ptr<roaring::Roaring>& null_bitmap = nullptr);
 
 } // namespace doris::segment_v2::inverted_index::query_v2

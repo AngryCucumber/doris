@@ -156,8 +156,7 @@ public class ReportHandler extends Daemon {
     }
 
     private BlockingQueue<BackendReportType> getShardQueue(long beId) {
-        // backend ids are always positive, so the modulo is non-negative
-        return reportQueues.get((int) (beId % reportWorkerNum));
+        return reportQueues.get((int) Math.floorMod(beId, (long) reportWorkerNum));
     }
 
     private int getTotalQueueSize() {
@@ -271,16 +270,22 @@ public class ReportHandler extends Daemon {
         synchronized (reportTasks) {
             if (reportTasks.containsKey(backendReportType)) {
                 // A report of the same backend and type is still pending in the queue.
-                // Just replace its payload with the latest one instead of enqueueing a duplicated
-                // key, otherwise a slow consumer piles up duplicated keys until the queue limit
-                // is reached, and then reports get rejected while the stale payload is kept.
+                // Replace its payload with the latest one instead of enqueueing a duplicated
+                // key, while preventing an older out-of-order TABLET report from overwriting
+                // a newer queued report version.
+                if (reportTask.reportType == ReportType.TABLET) {
+                    ReportTask existing = reportTasks.get(backendReportType);
+                    if (existing != null && existing.reportVersion > reportTask.reportVersion) {
+                        return;
+                    }
+                }
                 reportTasks.put(backendReportType, reportTask);
                 return;
             }
 
             int currentSize = getTotalQueueSize();
             int maxReportQueueSize = Math.max(Config.report_queue_size,
-                    10 * Env.getCurrentSystemInfo().getAllBackendIds().size());
+                    10 * Env.getCurrentSystemInfo().getAllClusterBackendsNoException().size());
             if (currentSize > maxReportQueueSize) {
                 LOG.warn("the report queue size exceeds the limit: {}. current: {}", maxReportQueueSize, currentSize);
                 throw new Exception(
@@ -288,9 +293,12 @@ public class ReportHandler extends Daemon {
                                 + maxReportQueueSize + ". current: " + currentSize);
             }
 
+            // LinkedBlockingQueue is unbounded; offer() is non-interruptible so an interrupted
+            // Thrift thread can never leave an orphaned key in reportTasks.
+            if (!getShardQueue(reportTask.beId).offer(backendReportType)) {
+                throw new Exception("failed to enqueue report task for backend " + reportTask.beId);
+            }
             reportTasks.put(backendReportType, reportTask);
-            // LinkedBlockingQueue is unbounded, so put() never blocks while holding the lock
-            getShardQueue(reportTask.beId).put(backendReportType);
         }
     }
 
@@ -621,7 +629,7 @@ public class ReportHandler extends Daemon {
                 backendId, backendTablets.size(), backendReportVersion);
 
         // storage medium map
-        HashMap<Long, TStorageMedium> storageMediumMap = Config.disable_storage_medium_check
+        Map<Long, TStorageMedium> storageMediumMap = Config.disable_storage_medium_check
                 ? Maps.newHashMap() : Env.getCurrentEnv().getPartitionIdToStorageMediumMap();
 
         // db id -> tablet id

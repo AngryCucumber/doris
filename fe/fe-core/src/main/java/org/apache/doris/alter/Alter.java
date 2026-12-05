@@ -14,6 +14,8 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+//
+// Modified for MassDB SQL. See MODIFICATIONS.md for details.
 
 package org.apache.doris.alter;
 
@@ -1056,6 +1058,7 @@ public class Alter {
             // 1. date property
             if (newDataProperty != null) {
                 partitionInfo.setDataProperty(partition.getId(), newDataProperty);
+                Env.getCurrentEnv().invalidateStorageMediumMapCache();
             }
             // 2. replica allocation
             if (!replicaAlloc.isNotSet()) {
@@ -1198,6 +1201,7 @@ public class Alter {
             PartitionInfo partitionInfo = olapTable.getPartitionInfo();
             if (info.getDataProperty() != null) {
                 partitionInfo.setDataProperty(info.getPartitionId(), info.getDataProperty());
+                Env.getCurrentEnv().invalidateStorageMediumMapCache();
             }
             if (!info.getReplicaAlloc().isNotSet()) {
                 partitionInfo.setReplicaAllocation(info.getPartitionId(), info.getReplicaAlloc());

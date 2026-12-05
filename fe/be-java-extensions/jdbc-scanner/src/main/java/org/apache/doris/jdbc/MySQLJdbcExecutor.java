@@ -28,14 +28,15 @@ import org.apache.doris.thrift.TOdbcTableType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.util.concurrent.MoreExecutors;
-import com.google.gson.Gson;
-import com.google.gson.GsonBuilder;
-import com.google.gson.ToNumberPolicy;
-import com.google.gson.reflect.TypeToken;
+import com.google.gson.stream.JsonReader;
+import com.google.gson.stream.JsonToken;
 import org.apache.log4j.Logger;
 
+import java.io.IOException;
+import java.io.StringReader;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -45,17 +46,15 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.temporal.ChronoField;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.stream.Collectors;
 
 public class MySQLJdbcExecutor extends BaseJdbcExecutor {
     private static final Logger LOG = Logger.getLogger(MySQLJdbcExecutor.class);
 
-    // Keep the numeric text until the target type is known, preserving large integers and signed zero.
-    private static final Gson gson = new GsonBuilder()
-            .setObjectToNumberStrategy(ToNumberPolicy.LAZILY_PARSED_NUMBER).create();
+    // Use proleptic year 'uuuu' so valid Doris MIN_DATETIME_V2 (0000-01-01 00:00:00) parses cleanly.
     private static final DateTimeFormatter ARRAY_DATETIME_FORMATTER = new DateTimeFormatterBuilder()
-            .appendPattern("yyyy-MM-dd HH:mm:ss")
+            .appendPattern("uuuu-MM-dd HH:mm:ss")
             .appendFraction(ChronoField.NANO_OF_SECOND, 0, 6, true)
             .toFormatter();
 
@@ -236,126 +235,104 @@ public class MySQLJdbcExecutor extends BaseJdbcExecutor {
         }
     }
 
+    /**
+     * Single-pass streaming decoder for Doris/MassDB array text payloads. Avoids O(depth)
+     * re-serialization, per-row TypeToken construction, and intermediate Double rounding.
+     */
     private Object convertArray(Object input, ColumnType columnType) {
         if (input == null) {
             return null;
         }
-        java.lang.reflect.Type listType = getListTypeForArray(columnType);
-        if (columnType.getType() == Type.BOOLEAN) {
-            List<?> list = gson.fromJson((String) input, List.class);
-            return list.stream().map(item -> {
-                if (item == null || item instanceof Boolean) {
-                    return item;
-                } else if (item instanceof Number) {
-                    return ((Number) item).intValue() != 0;
-                } else {
-                    throw new IllegalArgumentException("Cannot convert " + item + " to Boolean.");
-                }
-            }).collect(Collectors.toList());
-        } else if (columnType.getType() == Type.DATE || columnType.getType() == Type.DATEV2) {
-            List<?> list = gson.fromJson((String) input, List.class);
-            return list.stream().map(item -> {
-                if (item == null) {
-                    return null;
-                } else if (item instanceof String) {
-                    return LocalDate.parse((String) item);
-                } else {
-                    throw new IllegalArgumentException("Cannot convert " + item + " to LocalDate.");
-                }
-            }).collect(Collectors.toList());
-        } else if (columnType.getType() == Type.DATETIME || columnType.getType() == Type.DATETIMEV2) {
-            List<?> list = gson.fromJson((String) input, List.class);
-            return list.stream().map(item -> {
-                if (item == null) {
-                    return null;
-                } else if (item instanceof String) {
-                    return LocalDateTime.parse((String) item, ARRAY_DATETIME_FORMATTER);
-                } else {
-                    throw new IllegalArgumentException("Cannot convert " + item + " to LocalDateTime.");
-                }
-            }).collect(Collectors.toList());
-        } else if (columnType.getType() == Type.LARGEINT) {
-            List<?> list = gson.fromJson((String) input, List.class);
-            return list.stream().map(item -> {
-                if (item == null) {
-                    return null;
-                } else if (item instanceof Number) {
-                    return new BigDecimal(item.toString()).toBigInteger();
-                } else if (item instanceof String) {
-                    return new BigDecimal((String) item).toBigInteger();
-                } else {
-                    throw new IllegalArgumentException("Cannot convert " + item + " to BigInteger.");
-                }
-            }).collect(Collectors.toList());
-        } else if (columnType.getType() == Type.ARRAY) {
-            ColumnType childType = columnType.getChildTypes().get(0);
-            List<?> rawList = gson.fromJson((String) input, List.class);
-            return rawList.stream()
-                    .map(element -> {
-                        if (element == null) {
-                            return null;
-                        }
-                        String elementJson = gson.toJson(element);
-                        return convertArray(elementJson, childType);
-                    })
-                    .collect(Collectors.toList());
-        } else {
-            return gson.fromJson((String) input, listType);
+        try (JsonReader reader = new JsonReader(new StringReader((String) input))) {
+            reader.setLenient(true);
+            return readArray(reader, columnType);
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Failed to parse array value", e);
         }
     }
 
-    private java.lang.reflect.Type getListTypeForArray(ColumnType type) {
+    private List<Object> readArray(JsonReader reader, ColumnType elementType) throws IOException {
+        if (reader.peek() == JsonToken.NULL) {
+            reader.nextNull();
+            return null;
+        }
+        List<Object> result = new ArrayList<>();
+        reader.beginArray();
+        while (reader.hasNext()) {
+            result.add(readArrayElement(reader, elementType));
+        }
+        reader.endArray();
+        return result;
+    }
+
+    private Object readArrayElement(JsonReader reader, ColumnType type) throws IOException {
+        JsonToken token = reader.peek();
+        if (token == JsonToken.NULL) {
+            reader.nextNull();
+            return null;
+        }
         switch (type.getType()) {
             case BOOLEAN:
-                return new TypeToken<List<Boolean>>() {
-                }.getType();
+                if (token == JsonToken.BOOLEAN) {
+                    return reader.nextBoolean();
+                } else if (token == JsonToken.NUMBER) {
+                    return reader.nextInt() != 0;
+                } else {
+                    throw new IllegalArgumentException("Cannot convert token " + token + " to Boolean.");
+                }
             case TINYINT:
-                return new TypeToken<List<Byte>>() {
-                }.getType();
+                return (byte) reader.nextInt();
             case SMALLINT:
-                return new TypeToken<List<Short>>() {
-                }.getType();
+                return (short) reader.nextInt();
             case INT:
-                return new TypeToken<List<Integer>>() {
-                }.getType();
+                return reader.nextInt();
             case BIGINT:
-                return new TypeToken<List<Long>>() {
-                }.getType();
+                return reader.nextLong();
             case LARGEINT:
-                return new TypeToken<List<BigInteger>>() {
-                }.getType();
+                if (token == JsonToken.NUMBER || token == JsonToken.STRING) {
+                    return parseBigInteger(reader.nextString());
+                } else {
+                    throw new IllegalArgumentException("Cannot convert token " + token + " to BigInteger.");
+                }
             case FLOAT:
-                return new TypeToken<List<Float>>() {
-                }.getType();
+                return (float) reader.nextDouble();
             case DOUBLE:
-                return new TypeToken<List<Double>>() {
-                }.getType();
+                return reader.nextDouble();
             case DECIMALV2:
             case DECIMAL32:
             case DECIMAL64:
             case DECIMAL128:
-                return new TypeToken<List<BigDecimal>>() {
-                }.getType();
+                return new BigDecimal(reader.nextString());
             case DATE:
             case DATEV2:
-                return new TypeToken<List<LocalDate>>() {
-                }.getType();
+                if (token != JsonToken.STRING) {
+                    throw new IllegalArgumentException("Cannot convert token " + token + " to LocalDate.");
+                }
+                return LocalDate.parse(reader.nextString());
             case DATETIME:
             case DATETIMEV2:
-                return new TypeToken<List<LocalDateTime>>() {
-                }.getType();
+                if (token != JsonToken.STRING) {
+                    throw new IllegalArgumentException("Cannot convert token " + token + " to LocalDateTime.");
+                }
+                return LocalDateTime.parse(reader.nextString(), ARRAY_DATETIME_FORMATTER);
             case CHAR:
             case VARCHAR:
             case STRING:
-                return new TypeToken<List<String>>() {
-                }.getType();
+                return reader.nextString();
+            case VARBINARY:
+                return reader.nextString().getBytes(StandardCharsets.UTF_8);
             case ARRAY:
-                java.lang.reflect.Type childType = getListTypeForArray(type.getChildTypes().get(0));
-                TypeToken<?> token = TypeToken.getParameterized(List.class, childType);
-                return token.getType();
+                return readArray(reader, type.getChildTypes().get(0));
             default:
                 throw new IllegalArgumentException("Unsupported column type: " + type.getType());
         }
+    }
+
+    private static BigInteger parseBigInteger(String raw) {
+        if (raw.indexOf('.') < 0 && raw.indexOf('e') < 0 && raw.indexOf('E') < 0) {
+            return new BigInteger(raw);
+        }
+        return new BigDecimal(raw).toBigInteger();
     }
 
     private String mysqlByteArrayToHexString(byte[] bytes) {

@@ -26,10 +26,19 @@
 #include <unordered_map>
 
 #include "gen_cpp/Exprs_types.h"
+#include "io/fs/local_file_system.h"
 #include "olap/rowset/segment_v2/index_iterator.h"
+#include "olap/rowset/segment_v2/inverted_index/analyzer/custom_analyzer.h"
+#include "olap/rowset/segment_v2/inverted_index/query_v2/boolean_query/boolean_query_builder.h"
+#include "olap/rowset/segment_v2/inverted_index/query_v2/boolean_query/operator.h"
+#include "olap/rowset/segment_v2/inverted_index/query_v2/collect/doc_set_collector.h"
+#include "olap/rowset/segment_v2/inverted_index/query_v2/collect/multi_segment_util.h"
 #include "olap/rowset/segment_v2/inverted_index/query_v2/phrase_query/multi_phrase_query.h"
 #include "olap/rowset/segment_v2/inverted_index/query_v2/phrase_query/multi_phrase_weight.h"
 #include "olap/rowset/segment_v2/inverted_index/query_v2/phrase_query/phrase_query.h"
+#include "olap/rowset/segment_v2/inverted_index/query_v2/term_query/term_query.h"
+#include "olap/rowset/segment_v2/inverted_index/util/string_helper.h"
+#include "olap/rowset/segment_v2/inverted_index_cache.h"
 #include "vec/core/block.h"
 
 namespace doris::vectorized {
@@ -2114,6 +2123,263 @@ TEST_F(FunctionSearchTest, TestSearcherCacheHandlesLifetime) {
     // that binding_cache is empty)
     EXPECT_TRUE(resolver.binding_cache().empty());
     EXPECT_TRUE(resolver.readers().empty());
+}
+
+namespace {
+
+std::shared_ptr<lucene::index::IndexReader> create_multi_segment_reader(
+        const std::string& dir, const std::string& field_name, const std::vector<std::string>& docs,
+        int max_buffered_docs) {
+    auto st = io::global_local_filesystem()->delete_directory(dir);
+    EXPECT_TRUE(st.ok()) << st;
+    st = io::global_local_filesystem()->create_directory(dir);
+    EXPECT_TRUE(st.ok()) << st;
+
+    segment_v2::inverted_index::CustomAnalyzerConfig::Builder builder;
+    builder.with_tokenizer_config("standard", {});
+    auto analyzer =
+            segment_v2::inverted_index::CustomAnalyzer::build_custom_analyzer(builder.build());
+
+    auto* writer = _CLNEW lucene::index::IndexWriter(dir.c_str(), analyzer.get(), true);
+    writer->setMaxBufferedDocs(max_buffered_docs);
+    writer->setRAMBufferSizeMB(-1);
+    writer->setMaxFieldLength(0x7FFFFFFFL);
+    writer->setMergeFactor(1000000000);
+    writer->setUseCompoundFile(false);
+
+    auto char_reader = std::make_shared<lucene::util::SStringReader<char>>();
+    auto* doc = _CLNEW lucene::document::Document();
+    int32_t field_cfg = lucene::document::Field::STORE_NO;
+    field_cfg |= lucene::document::Field::INDEX_NONORMS;
+    field_cfg |= lucene::document::Field::INDEX_TOKENIZED;
+    auto field_w = std::wstring(field_name.begin(), field_name.end());
+    auto* field = _CLNEW lucene::document::Field(field_w.c_str(), field_cfg);
+    field->setOmitTermFreqAndPositions(false);
+    doc->add(*field);
+
+    for (const auto& text : docs) {
+        char_reader->init(text.data(), text.size(), false);
+        auto* stream = analyzer->reusableTokenStream(field->name(), char_reader);
+        field->setValue(stream);
+        writer->addDocument(doc);
+    }
+
+    writer->close();
+    _CLLDELETE(writer);
+    _CLLDELETE(doc);
+
+    auto* fs_dir = lucene::store::FSDirectory::getDirectory(dir.c_str());
+    auto* raw_reader = lucene::index::IndexReader::open(fs_dir, true);
+    return {raw_reader, [fs_dir](lucene::index::IndexReader* r) mutable {
+                if (r != nullptr) {
+                    r->close();
+                    _CLDELETE(r);
+                }
+                _CLDECDELETE(fs_dir);
+            }};
+}
+
+class StaticNullIterator final : public segment_v2::IndexIterator {
+public:
+    StaticNullIterator(segment_v2::InvertedIndexQueryCache* cache, std::string field,
+                       std::shared_ptr<roaring::Roaring> null_bitmap)
+            : _cache(cache), _field(std::move(field)), _null_bitmap(std::move(null_bitmap)) {}
+
+    segment_v2::IndexReaderPtr get_reader(segment_v2::IndexReaderType) const override {
+        return nullptr;
+    }
+
+    Status read_from_index(const segment_v2::IndexParam&) override { return Status::OK(); }
+
+    Status read_null_bitmap(segment_v2::InvertedIndexQueryCacheHandle* cache_handle) override {
+        if (!_null_bitmap || _null_bitmap->isEmpty()) {
+            return Status::OK();
+        }
+        segment_v2::InvertedIndexQueryCache::CacheKey key {
+                "/ut_multi_seg", _field, segment_v2::InvertedIndexQueryType::EQUAL_QUERY, "null"};
+        _cache->insert(key, _null_bitmap, cache_handle);
+        return Status::OK();
+    }
+
+    Result<bool> has_null() override { return _null_bitmap && !_null_bitmap->isEmpty(); }
+
+private:
+    segment_v2::InvertedIndexQueryCache* _cache;
+    std::string _field;
+    std::shared_ptr<roaring::Roaring> _null_bitmap;
+};
+
+class MapNullResolver final : public segment_v2::inverted_index::query_v2::NullBitmapResolver {
+public:
+    explicit MapNullResolver(std::unordered_map<std::string, segment_v2::IndexIterator*> iters)
+            : _iters(std::move(iters)) {}
+
+    segment_v2::IndexIterator* iterator_for(const segment_v2::inverted_index::query_v2::Scorer&,
+                                            const std::string& logical_field) const override {
+        auto it = _iters.find(logical_field);
+        return it == _iters.end() ? nullptr : it->second;
+    }
+
+private:
+    std::unordered_map<std::string, segment_v2::IndexIterator*> _iters;
+};
+
+} // namespace
+
+TEST_F(FunctionSearchTest, TestMultiSegment3VLNullSemantics) {
+    namespace qv2 = segment_v2::inverted_index::query_v2;
+    const std::string dir_a = "./ut_dir/function_search_multi_seg_a";
+    const std::string dir_b = "./ut_dir/function_search_multi_seg_b";
+
+    // 6 docs with maxBufferedDocs=2 => 3 real CLucene sub-segments: [0..1], [2..3], [4..5].
+    auto reader_a =
+            create_multi_segment_reader(dir_a, "a", {"", "foo", "foo", "other", "other", "foo"}, 2);
+    auto reader_b =
+            create_multi_segment_reader(dir_b, "b", {"other", "bar", "", "", "bar", "other"}, 2);
+    ASSERT_NE(qv2::sub_readers(reader_a.get()), nullptr);
+    ASSERT_EQ(3, qv2::sub_readers(reader_a.get())->length);
+    ASSERT_NE(qv2::sub_readers(reader_b.get()), nullptr);
+    ASSERT_EQ(3, qv2::sub_readers(reader_b.get())->length);
+
+    std::unique_ptr<segment_v2::InvertedIndexQueryCache> cache(
+            segment_v2::InvertedIndexQueryCache::create_global_cache(1024 * 1024));
+    auto null_a = std::make_shared<roaring::Roaring>();
+    null_a->add(0); // sub-segment 0 local 0
+    auto null_b = std::make_shared<roaring::Roaring>();
+    null_b->add(2); // sub-segment 1 local 0 (TRUE OR NULL on doc 2!)
+    null_b->add(3); // sub-segment 1 local 1 (FALSE OR NULL on doc 3!)
+
+    StaticNullIterator iter_a(cache.get(), "a", null_a);
+    StaticNullIterator iter_b(cache.get(), "b", null_b);
+    MapNullResolver resolver({{"a", &iter_a}, {"b", &iter_b}});
+
+    auto ctx = std::make_shared<IndexQueryContext>();
+    ctx->collection_statistics = std::make_shared<CollectionStatistics>();
+    ctx->collection_similarity = std::make_shared<CollectionSimilarity>();
+
+    qv2::QueryExecutionContext exec_ctx;
+    exec_ctx.segment_num_rows = 6;
+    exec_ctx.readers = {reader_a, reader_b};
+    exec_ctx.reader_bindings["a#0"] = reader_a;
+    exec_ctx.reader_bindings["b#0"] = reader_b;
+    exec_ctx.field_reader_bindings[L"a"] = reader_a;
+    exec_ctx.field_reader_bindings[L"b"] = reader_b;
+    exec_ctx.binding_fields["a#0"] = {"a", "a", L"a"};
+    exec_ctx.binding_fields["b#0"] = {"b", "b", L"b"};
+    exec_ctx.null_resolver = &resolver;
+
+    auto make_term_a = [&]() { return std::make_shared<qv2::TermQuery>(ctx, L"a", L"foo"); };
+    auto make_term_b = [&]() { return std::make_shared<qv2::TermQuery>(ctx, L"b", L"bar"); };
+
+    // 1) a:foo OR b:bar -> doc 2 (TRUE OR NULL) MUST be TRUE, not dropped; NULL rows = {0, 3}.
+    {
+        qv2::OperatorBooleanQueryBuilder or_builder(qv2::OperatorType::OP_OR);
+        or_builder.add(make_term_a(), "a#0");
+        or_builder.add(make_term_b(), "b#0");
+        auto weight = or_builder.build()->weight(false);
+        auto true_bm = std::make_shared<roaring::Roaring>();
+        auto null_bm = std::make_shared<roaring::Roaring>();
+        qv2::collect_multi_segment_doc_set(weight, exec_ctx, "", true_bm, nullptr, false, null_bm);
+        InvertedIndexResultBitmap res(true_bm, null_bm);
+        res.mask_out_null();
+        roaring::Roaring expected_true {1, 2, 4, 5};
+        roaring::Roaring expected_null {0, 3};
+        EXPECT_EQ(expected_true, *res.get_data_bitmap());
+        EXPECT_EQ(expected_null, *res.get_null_bitmap());
+    }
+
+    // 2) NOT a:foo -> doc 4 (local 0 in sub-seg 2) MUST be TRUE even though global doc 0 is NULL.
+    {
+        qv2::OperatorBooleanQueryBuilder not_builder(qv2::OperatorType::OP_NOT);
+        not_builder.add(make_term_a(), "a#0");
+        auto weight = not_builder.build()->weight(false);
+        auto true_bm = std::make_shared<roaring::Roaring>();
+        auto null_bm = std::make_shared<roaring::Roaring>();
+        qv2::collect_multi_segment_doc_set(weight, exec_ctx, "", true_bm, nullptr, false, null_bm);
+        InvertedIndexResultBitmap res(true_bm, null_bm);
+        res.mask_out_null();
+        roaring::Roaring expected_true {3, 4};
+        roaring::Roaring expected_null {0};
+        EXPECT_EQ(expected_true, *res.get_data_bitmap());
+        EXPECT_EQ(expected_null, *res.get_null_bitmap());
+    }
+
+    // 3) a:foo AND b:bar -> doc 0 (NULL AND FALSE) and doc 3 (FALSE AND NULL) MUST be FALSE,
+    //    NOT NULL; only doc 2 (TRUE AND NULL) is NULL.
+    {
+        qv2::OperatorBooleanQueryBuilder and_builder(qv2::OperatorType::OP_AND);
+        and_builder.add(make_term_a(), "a#0");
+        and_builder.add(make_term_b(), "b#0");
+        auto weight = and_builder.build()->weight(false);
+        auto true_bm = std::make_shared<roaring::Roaring>();
+        auto null_bm = std::make_shared<roaring::Roaring>();
+        qv2::collect_multi_segment_doc_set(weight, exec_ctx, "", true_bm, nullptr, false, null_bm);
+        InvertedIndexResultBitmap res(true_bm, null_bm);
+        res.mask_out_null();
+        roaring::Roaring expected_true {1};
+        roaring::Roaring expected_null {2};
+        EXPECT_EQ(expected_true, *res.get_data_bitmap());
+        EXPECT_EQ(expected_null, *res.get_null_bitmap());
+    }
+
+    exec_ctx = {};
+    reader_a.reset();
+    reader_b.reset();
+    EXPECT_TRUE(io::global_local_filesystem()->delete_directory(dir_a).ok());
+    EXPECT_TRUE(io::global_local_filesystem()->delete_directory(dir_b).ok());
+}
+
+TEST_F(FunctionSearchTest, TestMultiSegmentIncompatibleTopologyRejected) {
+    namespace qv2 = segment_v2::inverted_index::query_v2;
+    const std::string dir_3 = "./ut_dir/function_search_topo_3";
+    const std::string dir_2 = "./ut_dir/function_search_topo_2";
+    const std::string dir_1 = "./ut_dir/function_search_topo_1";
+    std::vector<std::string> docs = {"foo", "bar", "foo", "bar", "foo", "bar"};
+
+    auto reader_3 = create_multi_segment_reader(dir_3, "a", docs, 2);   // 3 sub-segments
+    auto reader_2 = create_multi_segment_reader(dir_2, "b", docs, 3);   // 2 sub-segments
+    auto reader_1 = create_multi_segment_reader(dir_1, "c", docs, 100); // 1 single segment
+
+    // 3 sub-segments vs 2 sub-segments must throw INVERTED_INDEX_NOT_SUPPORTED (never OOB read).
+    {
+        qv2::QueryExecutionContext ctx;
+        ctx.segment_num_rows = 6;
+        ctx.readers = {reader_3, reader_2};
+        ctx.reader_bindings["a#0"] = reader_3;
+        ctx.reader_bindings["b#0"] = reader_2;
+        bool threw_unsupported = false;
+        try {
+            qv2::for_each_index_segment(ctx, "",
+                                        [](const qv2::QueryExecutionContext&, uint32_t) {});
+        } catch (const Exception& e) {
+            threw_unsupported = (e.code() == ErrorCode::INVERTED_INDEX_NOT_SUPPORTED);
+        }
+        EXPECT_TRUE(threw_unsupported);
+    }
+
+    // 3 sub-segments vs 1 single segment must also reject (never mix local and global doc IDs).
+    {
+        qv2::QueryExecutionContext ctx;
+        ctx.segment_num_rows = 6;
+        ctx.readers = {reader_1, reader_3};
+        ctx.reader_bindings["c#0"] = reader_1;
+        ctx.reader_bindings["a#0"] = reader_3;
+        bool threw_unsupported = false;
+        try {
+            qv2::for_each_index_segment(ctx, "c#0",
+                                        [](const qv2::QueryExecutionContext&, uint32_t) {});
+        } catch (const Exception& e) {
+            threw_unsupported = (e.code() == ErrorCode::INVERTED_INDEX_NOT_SUPPORTED);
+        }
+        EXPECT_TRUE(threw_unsupported);
+    }
+
+    reader_3.reset();
+    reader_2.reset();
+    reader_1.reset();
+    EXPECT_TRUE(io::global_local_filesystem()->delete_directory(dir_3).ok());
+    EXPECT_TRUE(io::global_local_filesystem()->delete_directory(dir_2).ok());
+    EXPECT_TRUE(io::global_local_filesystem()->delete_directory(dir_1).ok());
 }
 
 } // namespace doris::vectorized

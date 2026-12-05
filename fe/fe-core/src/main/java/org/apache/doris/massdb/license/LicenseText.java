@@ -39,6 +39,20 @@ public final class LicenseText {
         return true;
     }
 
+    /** Allocation-free check for 64 lowercase hexadecimal characters (SHA-256 hex digest). */
+    public static boolean isHex64(String value) {
+        if (value == null || value.length() != 64) {
+            return false;
+        }
+        for (int i = 0; i < 64; i++) {
+            char c = value.charAt(i);
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static boolean forbidden(int point) {
         for (int[] interval : FORBIDDEN) {
             if (point >= interval[0] && point <= interval[1]) {

@@ -428,18 +428,27 @@ class LicenseControllerTest {
             // Signed by the CA in this FE's key store, for the master's registered address: the master answers.
             Config.massdb_license_fe_management_ports = new String[] {
                     "127.0.0.1:9011=" + masters.get("peer").getAddress().getPort()};
-            ResponseEntity<?> answered = controller.importCertificate(
-                    request("POST", bytes("{\"certificate\":\"signed\"}")), servletResponse);
+            HttpServletRequest httpsReq = request("POST", bytes("{\"certificate\":\"signed\"}"));
+            Mockito.when(httpsReq.getScheme()).thenReturn("https");
+            ResponseEntity<?> answered = controller.importCertificate(httpsReq, servletResponse);
             Assertions.assertEquals(409, answered.getStatusCode().value());
             Assertions.assertEquals("LICENSE_IMPORT_SUPERSEDED", body(answered).get("reason"));
+            Assertions.assertEquals(1, requests.get());
+
+            // Plaintext HTTP must be refused when enable_https is true before auth or forwarding.
+            ResponseEntity<?> plainRejected = controller.importCertificate(
+                    request("POST", bytes("{\"certificate\":\"signed\"}")), servletResponse);
+            Assertions.assertEquals(403, plainRejected.getStatusCode().value());
+            Assertions.assertEquals("HTTPS_REQUIRED", body(plainRejected).get("reason"));
             Assertions.assertEquals(1, requests.get());
 
             // An untrusted certificate or one naming another address: nothing is sent, so NOT_SUBMITTED.
             for (String name : new String[] {"rogue", "wrong-name"}) {
                 Config.massdb_license_fe_management_ports = new String[] {
                         "127.0.0.1:9011=" + masters.get(name).getAddress().getPort()};
-                ResponseEntity<?> refused = controller.importCertificate(
-                        request("POST", bytes("{\"certificate\":\"signed\"}")), servletResponse);
+                HttpServletRequest req = request("POST", bytes("{\"certificate\":\"signed\"}"));
+                Mockito.when(req.getScheme()).thenReturn("https");
+                ResponseEntity<?> refused = controller.importCertificate(req, servletResponse);
                 Assertions.assertEquals(503, refused.getStatusCode().value(), name);
                 Assertions.assertEquals("LICENSE_NOT_READY", body(refused).get("reason"), name);
                 Assertions.assertEquals("NOT_SUBMITTED", body(refused).get("submission_status"), name);

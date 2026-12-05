@@ -394,19 +394,28 @@ public class JdbcMySQLClient extends JdbcClient {
             return Type.UNSUPPORTED;
         }
 
-        String upperType = type.toUpperCase(Locale.ROOT);
+        String upperType = type.trim().toUpperCase(Locale.ROOT);
 
         // For ARRAY type
         if (upperType.startsWith("ARRAY")) {
-            String innerType = upperType.substring(6, upperType.length() - 1).trim();
+            int openAngle = upperType.indexOf('<');
+            int closeAngle = upperType.lastIndexOf('>');
+            if (openAngle == -1 || closeAngle <= openAngle) {
+                return Type.UNSUPPORTED;
+            }
+            String innerType = upperType.substring(openAngle + 1, closeAngle).trim();
             JdbcFieldSchema innerFieldSchema = new JdbcFieldSchema(fieldSchema);
             innerFieldSchema.setDataTypeName(Optional.of(innerType));
             Type arrayInnerType = dorisTypeToDoris(innerFieldSchema);
+            if (arrayInnerType.isUnsupported()) {
+                return Type.UNSUPPORTED;
+            }
             return ArrayType.create(arrayInnerType, true);
         }
 
-        int openParen = upperType.indexOf("(");
-        String baseType = (openParen == -1) ? upperType : upperType.substring(0, openParen);
+        int openParen = upperType.indexOf('(');
+        int closeParen = openParen == -1 ? -1 : upperType.indexOf(')', openParen + 1);
+        String baseType = (openParen == -1) ? upperType : upperType.substring(0, openParen).trim();
 
         switch (baseType) {
             case "BOOL":
@@ -429,11 +438,16 @@ public class JdbcMySQLClient extends JdbcClient {
             case "DECIMAL":
             case "DECIMALV3": {
                 // Array metadata describes the outer column, not the element's precision and scale.
-                if (openParen != -1) {
-                    String[] precisionAndScale = upperType.substring(openParen + 1, upperType.length() - 1).split(",");
-                    int precision = Integer.parseInt(precisionAndScale[0].trim());
-                    int scale = Integer.parseInt(precisionAndScale[1].trim());
-                    return createDecimalOrStringType(precision, scale);
+                if (openParen != -1 && closeParen > openParen) {
+                    String args = upperType.substring(openParen + 1, closeParen).trim();
+                    String[] precisionAndScale = args.split(",");
+                    String pStr = precisionAndScale[0].trim();
+                    String sStr = precisionAndScale.length > 1 ? precisionAndScale[1].trim() : "0";
+                    if (!"*".equals(pStr) && !"*".equals(sStr)) {
+                        int precision = Integer.parseInt(pStr);
+                        int scale = Integer.parseInt(sStr);
+                        return createDecimalOrStringType(precision, scale);
+                    }
                 }
                 int precision = fieldSchema.requiredColumnSize();
                 int scale = fieldSchema.requiredDecimalDigits();
@@ -444,8 +458,8 @@ public class JdbcMySQLClient extends JdbcClient {
                 return ScalarType.createDateV2Type();
             case "DATETIME":
             case "DATETIMEV2": {
-                int scale = (openParen == -1) ? 0
-                        : Integer.parseInt(upperType.substring(openParen + 1, upperType.length() - 1));
+                int scale = (openParen == -1 || closeParen <= openParen) ? 0
+                        : Integer.parseInt(upperType.substring(openParen + 1, closeParen).trim());
                 if (scale > 6) {
                     scale = 6;
                 }
@@ -453,9 +467,9 @@ public class JdbcMySQLClient extends JdbcClient {
             }
             case "CHAR":
             case "CHARACTER":
-                return ScalarType.createCharType(dorisTypeLength(upperType, openParen, fieldSchema));
+                return ScalarType.createCharType(dorisTypeLength(upperType, openParen, closeParen, fieldSchema));
             case "VARCHAR":
-                return ScalarType.createVarcharType(dorisTypeLength(upperType, openParen, fieldSchema));
+                return ScalarType.createVarcharType(dorisTypeLength(upperType, openParen, closeParen, fieldSchema));
             case "STRING":
             case "TEXT":
             case "JSON":
@@ -466,14 +480,14 @@ public class JdbcMySQLClient extends JdbcClient {
             case "BITMAP":
                 return Type.BITMAP;
             case "VARBINARY":
-                return ScalarType.createVarbinaryType(dorisTypeLength(upperType, openParen, fieldSchema));
+                return ScalarType.createVarbinaryType(dorisTypeLength(upperType, openParen, closeParen, fieldSchema));
             default:
                 return Type.UNSUPPORTED;
         }
     }
 
-    private int dorisTypeLength(String type, int openParen, JdbcFieldSchema fieldSchema) {
-        return openParen == -1 ? fieldSchema.requiredColumnSize()
-                : Integer.parseInt(type.substring(openParen + 1, type.length() - 1).trim());
+    private int dorisTypeLength(String type, int openParen, int closeParen, JdbcFieldSchema fieldSchema) {
+        return (openParen == -1 || closeParen <= openParen) ? fieldSchema.requiredColumnSize()
+                : Integer.parseInt(type.substring(openParen + 1, closeParen).trim());
     }
 }

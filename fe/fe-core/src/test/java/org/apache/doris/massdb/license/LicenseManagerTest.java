@@ -2340,6 +2340,66 @@ class LicenseManagerTest {
         Assertions.assertEquals(1, target.getAppliedVersion());
     }
 
+    @Test
+    void uncertainCommitClearsWhenSupersededByHigherCommittedRecordAfterFailover() throws Exception {
+        start();
+        String c1 = certificate(1, 900, 10_000_000);
+        run(LicenseManager.Action.IMPORT, c1);
+        Assertions.assertTrue(manager.isReadyForReads());
+
+        // Simulate acknowledgement loss during commit on the old master.
+        String c2 = certificate(2, 900, 20_000_000);
+        host.throwAfterWrite = true;
+        LicenseManagementException uncertain = Assertions.assertThrows(LicenseManagementException.class,
+                () -> run(LicenseManager.Action.IMPORT, c2));
+        Assertions.assertEquals("LICENSE_COMMIT_UNCERTAIN", uncertain.getReason());
+        Assertions.assertFalse(manager.isReadyForReads());
+        host.throwAfterWrite = false;
+
+        // Lose leadership and replay a different record committed by a new master at the same or higher version.
+        manager.onNonMaster();
+        host.master = false;
+        LicensePersistRecord committedBefore = (LicensePersistRecord) managerField("committed");
+        LicensePersistRecord superseding = committedBefore.withClockCleared();
+        Assertions.assertTrue(superseding.getVersion() >= committedBefore.getVersion() + 1);
+        manager.replay(superseding);
+        Assertions.assertTrue(manager.isReadyForReads());
+        Assertions.assertEquals(LicenseQueryStatus.VALID, manager.queryStatus());
+    }
+
+    @Test
+    void unconfirmedStartupBootJumpDoesNotPrematurelyActivatePendingRenewal() throws Exception {
+        start();
+        // Active certificate valid [900, 5000), pending renewal valid [4000, 20000).
+        run(LicenseManager.Action.IMPORT, certificate(1, 900, 5_000));
+        run(LicenseManager.Action.IMPORT, certificate(2, 4_000, 20_000));
+        byte[] saved = image(manager);
+
+        // Restart FE with a broken RTC far in the future (10_000 s > pending.not_before=4000), still in settling.
+        Config.massdb_license_clock_settling_seconds = 600;
+        FakeClock brokenRtc = new FakeClock();
+        brokenRtc.wall = 10_000_000L;
+        Host restartedHost = new Host(host.path, host.root);
+        try (LicenseManager restarted = new LicenseManager(restartedHost, false, brokenRtc)) {
+            restarted.loadImage(input(saved));
+            restarted.onReplayComplete();
+            restarted.onMasterStart(false);
+            // Trigger one maintenance tick while the boot jump is still unconfirmed.
+            java.lang.reflect.Method maintenance = LicenseManager.class.getDeclaredMethod("maintenance",
+                    Class.forName("org.apache.doris.massdb.license.LicenseManager$InitializationProof"));
+            maintenance.setAccessible(true);
+            maintenance.invoke(restarted, new Object[] {null});
+            // Pending must NOT have been durably promoted to active over the 2026 certificate.
+            Assertions.assertTrue(restartedHost.records.isEmpty(),
+                    "Unconfirmed startup boot clock must not promote pending renewal");
+            java.lang.reflect.Field importsField = LicenseManager.class.getDeclaredField("imports");
+            importsField.setAccessible(true);
+            LicenseImportState state = (LicenseImportState) importsField.get(restarted);
+            Assertions.assertEquals(1, state.getActive().getDocument().getSequence());
+            Assertions.assertEquals(2, state.getPending().getDocument().getSequence());
+        }
+    }
+
     private void start() throws Exception {
         manager.onMasterStart(true);
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);

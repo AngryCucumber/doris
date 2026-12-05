@@ -482,56 +482,60 @@ Status FunctionSearch::evaluate_inverted_index_with_search_param(
     }
 
     std::shared_ptr<roaring::Roaring> roaring = std::make_shared<roaring::Roaring>();
-    if (enable_scoring && !is_asc && top_k > 0) {
-        bool use_wand = index_query_context->runtime_state != nullptr &&
-                        index_query_context->runtime_state->query_options()
-                                .enable_inverted_index_wand_query;
-        query_v2::collect_multi_segment_top_k(weight, exec_ctx, root_binding_key, top_k, roaring,
-                                              index_query_context->collection_similarity, use_wand);
-    } else {
-        query_v2::collect_multi_segment_doc_set(
-                weight, exec_ctx, root_binding_key, roaring,
-                index_query_context ? index_query_context->collection_similarity : nullptr,
-                enable_scoring);
+    std::shared_ptr<roaring::Roaring> null_bitmap = std::make_shared<roaring::Roaring>();
+    try {
+        if (enable_scoring && !is_asc && top_k > 0) {
+            bool use_wand = index_query_context->runtime_state != nullptr &&
+                            index_query_context->runtime_state->query_options()
+                                    .enable_inverted_index_wand_query;
+            query_v2::collect_multi_segment_top_k(
+                    weight, exec_ctx, root_binding_key, top_k, roaring,
+                    index_query_context->collection_similarity, use_wand);
+            if (exec_ctx.null_resolver) {
+                // Collect exact 3VL NULL bitmaps in each sub-segment's local coordinate space
+                // (sliced by SubSegmentNullBitmapResolver) after advancing each scorer to
+                // completion, then shift back into global segment doc IDs.
+                query_v2::for_each_index_segment(
+                        exec_ctx, root_binding_key,
+                        [&](const query_v2::QueryExecutionContext& seg_ctx, uint32_t seg_base) {
+                            auto scorer = weight->scorer(seg_ctx, root_binding_key);
+                            if (!scorer) {
+                                return;
+                            }
+                            uint32_t doc = scorer->doc();
+                            while (doc != query_v2::TERMINATED) {
+                                doc = scorer->advance();
+                            }
+                            if (scorer->has_null_bitmap(seg_ctx.null_resolver)) {
+                                const auto* bitmap = scorer->get_null_bitmap(seg_ctx.null_resolver);
+                                if (bitmap != nullptr) {
+                                    if (seg_base == 0) {
+                                        *null_bitmap |= *bitmap;
+                                    } else {
+                                        for (uint32_t local_doc : *bitmap) {
+                                            null_bitmap->add(local_doc + seg_base);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+            }
+        } else {
+            // Collect matched docs and 3VL NULL bitmap in a single pass per sub-segment so
+            // compound scorers (UnionScorer/AndScorer/OperatorBooleanWeight) are fully evaluated
+            // in local sub-segment coordinates and shifted back into global doc IDs.
+            query_v2::collect_multi_segment_doc_set(
+                    weight, exec_ctx, root_binding_key, roaring,
+                    index_query_context ? index_query_context->collection_similarity : nullptr,
+                    enable_scoring, exec_ctx.null_resolver ? null_bitmap : nullptr);
+        }
+    } catch (const Exception& e) {
+        return e.to_status();
     }
 
     VLOG_DEBUG << "search: Query completed, matched " << roaring->cardinality() << " documents";
-
-    // Extract NULL bitmap from three-valued logic scorer
-    // The scorer correctly computes which documents evaluate to NULL based on query logic
-    // For example: TRUE OR NULL = TRUE (not NULL), FALSE OR NULL = NULL
-    std::shared_ptr<roaring::Roaring> null_bitmap = std::make_shared<roaring::Roaring>();
-    if (exec_ctx.null_resolver) {
-        // Build the three-valued-logic scorer on a narrowed (single lucene sub-segment) context.
-        // Running weight->scorer() directly on the full multi-segment exec_ctx would make leaf
-        // scorers call TermDocs::readBlock() on a multi-segment reader, which CLucene does not
-        // support and which aborts the BE, so for_each_index_segment is still used for narrowing.
-        //
-        // The NULL bitmap itself, however, is fetched through the resolver from
-        // IndexIterator::read_null_bitmap(): one bitmap per index file PER FIELD, covering the
-        // whole data segment in GLOBAL row ids. It is not per lucene sub-segment, so it must NOT
-        // be shifted by the sub-segment doc base: re-adding it shifted marks valid rows as NULL
-        // and mask_out_null() below would then silently drop matching rows.
-        //
-        // Still visit every sub-segment (union, no offset) rather than only the first one: a leaf
-        // term that has postings only in a later sub-segment degrades to an EmptyScorer (no NULL
-        // bitmap) in the earlier ones, so collecting from a single sub-segment could miss that
-        // field's NULL rows. The union is idempotent because each field contributes the same
-        // global bitmap from whichever sub-segments have its postings.
-        query_v2::for_each_index_segment(
-                exec_ctx, root_binding_key,
-                [&](const query_v2::QueryExecutionContext& seg_ctx, uint32_t /*seg_base*/) {
-                    auto scorer = weight->scorer(seg_ctx, root_binding_key);
-                    if (scorer && scorer->has_null_bitmap(seg_ctx.null_resolver)) {
-                        const auto* bitmap = scorer->get_null_bitmap(seg_ctx.null_resolver);
-                        if (bitmap != nullptr) {
-                            *null_bitmap |= *bitmap;
-                        }
-                    }
-                });
-        VLOG_TRACE << "search: Extracted NULL bitmap with " << null_bitmap->cardinality()
-                   << " NULL documents";
-    }
+    VLOG_TRACE << "search: Extracted NULL bitmap with " << null_bitmap->cardinality()
+               << " NULL documents";
 
     VLOG_TRACE << "search: Before mask - true_bitmap=" << roaring->cardinality()
                << ", null_bitmap=" << null_bitmap->cardinality();

@@ -6,7 +6,7 @@
 # Use is governed by LICENSE-MASSDB.txt and a separate agreement with the company.
 # Upstream and third-party components retain their respective licenses.
 
-"""Summarize one offline JDK 17 Thread.print -l dump, without inferring lock owners.
+"""Summarize one offline JDK 17–21 Thread.print -l dump, without inferring lock owners.
 
 Exit codes: 0 = summary or lock matches; 1 = no lock matches; 2 = invalid input.
 Only the supplied text file is read. No JVM attach, network, or file writes occur.
@@ -21,11 +21,18 @@ import re
 import sys
 
 
-HEADER = re.compile(r'^"(?P<name>.*)"\s+.*\btid=0x[0-9a-f]+\b.*\bnid=0x[0-9a-f]+\b', re.I)
+# Supports both JDK 17 hex nid (nid=0x1a2b) and JDK 19+/21 decimal nid (nid=12345) without backtracking.
+HEADER = re.compile(
+    r'^"(?P<name>[^"\r\n]*)"\s+[^\r\n]*\btid=0x[0-9a-f]+\b[^\r\n]*\bnid=(?:0x[0-9a-f]+|\d+)\b',
+    re.I,
+)
 STATE = re.compile(r'^\s+java\.lang\.Thread\.State:\s+(\w+)')
 FRAME = re.compile(r'^\s+at\s+(.+?)\s*$')
-ADDRESS = re.compile(r'(?<![\w])0x[0-9a-f]+(?![\w])', re.I)
+DEADLOCK_HEADER = re.compile(r'^Found .*Java-level deadlock', re.I)
+# Match lock/monitor hex addresses (e.g. <0x...>, monitor 0x...) while skipping header tid/nid and stack [0x...].
+LOCK_ADDRESS = re.compile(r'<(?P<angled>0x[0-9a-f]+)>|(?<![\w\[=])(?P<bare>0x[0-9a-f]+)(?![\w\]])', re.I)
 NO_STATE = "NO_JAVA_STATE"
+MAX_DEADLOCK_LINES = 500
 FOCUS = (
     ("EditLog-Flusher", re.compile(r'EditLog-Flusher', re.I)),
     ("timePrinter / logTimestamp", re.compile(r'timePrinter|logTimestamp', re.I)),
@@ -45,6 +52,7 @@ class ThreadBlock:
     state: str
     frames: tuple
     raw: str
+    lock_addresses: frozenset
 
 
 def bounded_integer(low, high):
@@ -65,24 +73,49 @@ def lock_address(value):
     return int(value, 16)
 
 
+def extract_lock_addresses(line):
+    found = set()
+    for match in LOCK_ADDRESS.finditer(line):
+        hex_str = match.group("angled") or match.group("bare")
+        if hex_str:
+            found.add(int(hex_str, 16))
+    return found
+
+
 def parse_dump(stream, keep_raw=False):
     blocks = []
     warnings = []
+    deadlock_lines = []
     current = None
-    lines = []
+    cur_state = None
+    cur_frames = []
+    cur_raw = []
+    cur_locks = set()
     dump_headers = 0
     unknown_headers = []
     footer_seen = False
+    in_deadlock = False
+    deadlock_truncated = False
     has_text = False
     replacements = 0
 
     def finish():
+        nonlocal current, cur_state, cur_frames, cur_raw, cur_locks
         if current is None:
             return
-        states = [match.group(1) for line in lines if (match := STATE.match(line))]
-        frames = tuple(match.group(1) for line in lines if (match := FRAME.match(line)))
-        blocks.append(ThreadBlock(current[0], current[1], states[0] if states else NO_STATE,
-                                  frames, "".join(lines) if keep_raw else ""))
+        blocks.append(ThreadBlock(
+            current[0],
+            current[1],
+            cur_state if cur_state is not None else NO_STATE,
+            tuple(cur_frames),
+            "".join(cur_raw) if keep_raw else "",
+            frozenset(cur_locks) if keep_raw else frozenset(),
+        ))
+        current = None
+        cur_state = None
+        cur_frames = []
+        cur_raw = []
+        cur_locks = set()
 
     for number, line in enumerate(stream, 1):
         has_text = has_text or bool(line.strip())
@@ -91,9 +124,23 @@ def parse_dump(stream, keep_raw=False):
             dump_headers += 1
             if dump_headers > 1:
                 raise ValueError("检测到多个 dump；请每次只输入一个快照，锁地址不能跨快照关联")
-        if line.startswith("JNI global ref") or re.match(r'^Found .*Java-level deadlock', line):
+        if DEADLOCK_HEADER.match(line):
             finish()
-            current, lines = None, []
+            footer_seen = True
+            in_deadlock = True
+            if len(deadlock_lines) < MAX_DEADLOCK_LINES:
+                deadlock_lines.append((number, line))
+            else:
+                deadlock_truncated = True
+            continue
+        if in_deadlock:
+            if len(deadlock_lines) < MAX_DEADLOCK_LINES:
+                deadlock_lines.append((number, line))
+            else:
+                deadlock_truncated = True
+            continue
+        if line.startswith("JNI global ref"):
+            finish()
             footer_seen = True
             continue
         if footer_seen:
@@ -101,19 +148,30 @@ def parse_dump(stream, keep_raw=False):
         match = HEADER.match(line)
         if match:
             finish()
-            current, lines = (match.group("name"), number), [line]
+            current = (match.group("name"), number)
+            if keep_raw:
+                cur_raw = [line]
         elif line.startswith('"'):
-            # Do not attach an unsupported thread/deadlock header to its predecessor.
+            # Do not attach an unsupported thread header to its predecessor.
             finish()
-            current, lines = None, []
             unknown_headers.append(number)
         elif current is not None:
-            lines.append(line)
+            if cur_state is None:
+                state_match = STATE.match(line)
+                if state_match:
+                    cur_state = state_match.group(1)
+            frame_match = FRAME.match(line)
+            if frame_match:
+                cur_frames.append(frame_match.group(1))
+            if keep_raw:
+                cur_raw.append(line)
+                if "0x" in line or "0X" in line:
+                    cur_locks.update(extract_lock_addresses(line))
     finish()
     if not has_text:
         raise ValueError("输入为空或仅含空白")
     if not blocks:
-        raise ValueError("未识别到 JDK 17 线程头（需要引号线程名、tid 和 nid）")
+        raise ValueError("未识别到 JDK 17–21 线程头（需要引号线程名、tid 和 nid）")
     if dump_headers == 0:
         warnings.append("缺少 Full thread dump 标记；可能是片段，计数仅代表已识别内容")
     if not footer_seen:
@@ -123,7 +181,9 @@ def parse_dump(stream, keep_raw=False):
         warnings.append(f"跳过 {len(unknown_headers)} 个未知引号头；示例行号：{sample}")
     if replacements:
         warnings.append(f"出现 {replacements} 个 Unicode 替换字符；原始编码/损坏可能影响匹配")
-    return blocks, warnings
+    if deadlock_truncated:
+        warnings.append(f"Java-level deadlock 段落超过 {MAX_DEADLOCK_LINES} 行，仅展示前 {MAX_DEADLOCK_LINES} 行")
+    return blocks, warnings, deadlock_lines
 
 
 def names(blocks):
@@ -140,7 +200,17 @@ def print_limits(warnings):
         print(f"警告：{warning}")
 
 
-def print_summary(blocks, top, frame_count):
+def print_deadlocks(deadlock_lines):
+    if not deadlock_lines:
+        return
+    start_line = deadlock_lines[0][0]
+    print(f"\n[CRITICAL] 检测到 JVM 报告的 Java-level deadlock（原文件 L{start_line} 起）：")
+    for _, text in deadlock_lines:
+        print(f"  {text.rstrip()}")
+
+
+def print_summary(blocks, top, frame_count, deadlock_lines=()):
+    print_deadlocks(deadlock_lines)
     print(f"\n已识别线程块：{len(blocks)}")
     print("线程状态计数（无 java.lang.Thread.State 的 JVM/native 线程单列）：")
     for state, count in Counter(block.state for block in blocks).most_common():
@@ -165,12 +235,19 @@ def print_summary(blocks, top, frame_count):
     if omitted:
         print(f"\n其余 {len(ordered) - top} 组、{omitted} 个线程未展开。")
 
+    # Match FOCUS regexes once per unique frame stack (O(unique_stacks) instead of O(threads * frames)).
+    unique_frame_tuples = {frames for _, frames in groups}
     print("\n关注路径索引（类别可重叠；每类最多显示 3 个线程及首个命中帧）：")
     for label, pattern in FOCUS:
+        frame_hit = {}
+        for frames in unique_frame_tuples:
+            hit = next((frame for frame in frames if pattern.search(frame)), None)
+            if hit is not None:
+                frame_hit[frames] = hit
         matches = []
         for block in blocks:
-            matching_frame = next((frame for frame in block.frames if pattern.search(frame)), None)
-            if matching_frame or pattern.search(block.name):
+            matching_frame = frame_hit.get(block.frames)
+            if matching_frame is not None or pattern.search(block.name):
                 matches.append((block, matching_frame))
         print(f"  {label}: {len(matches)}")
         for block, frame in matches[:3]:
@@ -181,14 +258,16 @@ def print_summary(blocks, top, frame_count):
             print(f"    … 其余 {len(matches) - 3} 个匹配线程未展开")
 
 
-def print_lock_matches(blocks, address):
-    matches = [block for block in blocks
-               if any(int(match.group(), 16) == address for match in ADDRESS.finditer(block.raw))]
+def print_lock_matches(blocks, address, deadlock_lines=()):
+    matches = [block for block in blocks if address in block.lock_addresses]
+    deadlock_hit = any(address in extract_lock_addresses(line) for _, line in deadlock_lines)
+    if deadlock_hit:
+        print_deadlocks(deadlock_lines)
     print(f"\n地址 0x{address:x}：{len(matches)} 个关联线程块；这是引用检索，不是 owner 判定。")
     for block in matches:
         print(f"\n--- 原文件 L{block.line} 起 ---")
         print(block.raw.rstrip("\r\n"))
-    if not matches:
+    if not matches and not deadlock_hit:
         print("未找到引用；不代表锁不存在或没有 owner，可能未显示、已截断或地址来自其他快照。")
         return 1
     return 0
@@ -208,13 +287,13 @@ def main(argv=None):
         if not args.dump.is_file():
             raise ValueError("输入必须是现有普通文件")
         with args.dump.open("r", encoding="utf-8", errors="replace") as stream:
-            blocks, warnings = parse_dump(stream, keep_raw=args.lock is not None)
+            blocks, warnings, deadlock_lines = parse_dump(stream, keep_raw=args.lock is not None)
     except (OSError, ValueError) as error:
         parser.exit(2, f"错误：{error}\n")
     print_limits(warnings)
     if args.lock is not None:
-        return print_lock_matches(blocks, args.lock)
-    print_summary(blocks, args.top, args.frames)
+        return print_lock_matches(blocks, args.lock, deadlock_lines)
+    print_summary(blocks, args.top, args.frames, deadlock_lines)
     return 0
 
 

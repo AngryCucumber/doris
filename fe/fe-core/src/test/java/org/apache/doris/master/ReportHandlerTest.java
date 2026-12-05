@@ -126,4 +126,52 @@ public class ReportHandlerTest {
         int totalQueueSize = Deencapsulation.invoke(handler, "getTotalQueueSize");
         Assert.assertEquals(2, totalQueueSize);
     }
+
+    @Test
+    public void testInterruptedCallerDoesNotOrphanQueueKey() throws Exception {
+        ReportHandler handler = new ReportHandler();
+        Backend backend = addBackend(30001L);
+
+        Thread.currentThread().interrupt();
+        try {
+            TMasterResult res = handler.handleReport(buildTaskReport(backend, 1));
+            Assert.assertEquals(TStatusCode.OK, res.getStatus().getStatusCode());
+        } finally {
+            Thread.interrupted();
+        }
+
+        int totalQueueSize = Deencapsulation.invoke(handler, "getTotalQueueSize");
+        Assert.assertEquals(1, totalQueueSize);
+        List<BlockingQueue<?>> queues = Deencapsulation.getField(handler, "reportQueues");
+        int shard = (int) Math.floorMod(30001L, (long) queues.size());
+        Object takenTask = Deencapsulation.invoke(handler, "takeReportTask", shard);
+        Assert.assertNotNull(takenTask);
+        Assert.assertEquals(0, (int) Deencapsulation.invoke(handler, "getTotalQueueSize"));
+    }
+
+    @Test
+    public void testStaleTabletReportDoesNotOverwriteNewerQueuedReport() throws Exception {
+        ReportHandler handler = new ReportHandler();
+        Backend backend = addBackend(30002L);
+
+        TReportRequest newer = new TReportRequest();
+        newer.setBackend(new TBackend(backend.getHost(), backend.getBePort(), backend.getHttpPort()));
+        newer.setTablets(Maps.newHashMap());
+        newer.setReportVersion(11L);
+
+        TReportRequest older = new TReportRequest();
+        older.setBackend(new TBackend(backend.getHost(), backend.getBePort(), backend.getHttpPort()));
+        older.setTablets(Maps.newHashMap());
+        older.setReportVersion(10L);
+
+        Assert.assertEquals(TStatusCode.OK, handler.handleReport(newer).getStatus().getStatusCode());
+        Assert.assertEquals(TStatusCode.OK, handler.handleReport(older).getStatus().getStatusCode());
+
+        List<BlockingQueue<?>> queues = Deencapsulation.getField(handler, "reportQueues");
+        int shard = (int) Math.floorMod(30002L, (long) queues.size());
+        Object takenTask = Deencapsulation.invoke(handler, "takeReportTask", shard);
+        Assert.assertNotNull(takenTask);
+        long reportVersion = Deencapsulation.getField(takenTask, "reportVersion");
+        Assert.assertEquals(11L, reportVersion);
+    }
 }

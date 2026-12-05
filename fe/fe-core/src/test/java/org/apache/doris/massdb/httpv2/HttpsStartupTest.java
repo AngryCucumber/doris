@@ -34,44 +34,67 @@ public class HttpsStartupTest {
         LicenseTlsTestKeyStores stores = LicenseTlsTestKeyStores.get();
         int httpPort = freePort();
         int httpsPort = freePort();
-        Config.enable_https = true;
-        Config.http_port = httpPort;
-        Config.https_port = httpsPort;
-        FeConstants.runningUnitTest = true;
+        boolean oldEnableHttps = Config.enable_https;
+        int oldHttpPort = Config.http_port;
+        int oldHttpsPort = Config.https_port;
+        boolean oldUnitTest = FeConstants.runningUnitTest;
         HttpServer server = new HttpServer();
-        server.setPort(httpPort);
-        server.setHttpsPort(httpsPort);
-        // Signed for 127.0.0.1: Jetty 12 answers "400 Invalid SNI" when the certificate does not name the host.
-        server.setKeyStorePath(stores.peer.toString());
-        server.setKeyStorePassword(LicenseTlsTestKeyStores.PASSWORD);
-        server.setKeyStoreType("JKS");
-        server.setKeyStoreAlias(LicenseTlsTestKeyStores.ALIAS);
-        server.setEnableHttps(true);
-        server.setMaxHttpPostSize(100 * 1024 * 1024);
-        server.setAcceptors(2);
-        server.setSelectors(4);
-        server.setWorkers(0);
-        server.start();
-
-        HttpsURLConnection secure = (HttpsURLConnection) new URL("https://127.0.0.1:" + httpsPort
-                + "/api/bootstrap").openConnection(Proxy.NO_PROXY);
-        secure.setSSLSocketFactory(LicenseTlsTestKeyStores.clientContext(stores.local).getSocketFactory());
         try {
-            Assertions.assertEquals(200, secure.getResponseCode());
-        } finally {
-            secure.disconnect();
-        }
+            Config.enable_https = true;
+            Config.http_port = httpPort;
+            Config.https_port = httpsPort;
+            FeConstants.runningUnitTest = true;
+            server.setPort(httpPort);
+            server.setHttpsPort(httpsPort);
+            // Signed for 127.0.0.1: Jetty 12 answers "400 Invalid SNI" when the certificate does not name the host.
+            server.setKeyStorePath(stores.peer.toString());
+            server.setKeyStorePassword(LicenseTlsTestKeyStores.PASSWORD);
+            server.setKeyStoreType("JKS");
+            server.setKeyStoreAlias(LicenseTlsTestKeyStores.ALIAS);
+            server.setEnableHttps(true);
+            server.setMaxHttpPostSize(100 * 1024 * 1024);
+            server.setAcceptors(2);
+            server.setSelectors(4);
+            server.setWorkers(0);
+            server.start();
 
-        // The HTTP port still listens (FEs fetch images and journals from it) and sends GET /api/* to HTTPS.
-        HttpURLConnection plain = (HttpURLConnection) new URL("http://127.0.0.1:" + httpPort
-                + "/api/bootstrap").openConnection(Proxy.NO_PROXY);
-        plain.setInstanceFollowRedirects(false);
-        try {
-            Assertions.assertEquals(302, plain.getResponseCode());
-            Assertions.assertEquals("https://127.0.0.1:" + httpsPort + "/api/bootstrap",
-                    plain.getHeaderField("Location"));
+            HttpsURLConnection secure = (HttpsURLConnection) new URL("https://127.0.0.1:" + httpsPort
+                    + "/api/bootstrap").openConnection(Proxy.NO_PROXY);
+            secure.setSSLSocketFactory(LicenseTlsTestKeyStores.clientContext(stores.local).getSocketFactory());
+            try {
+                Assertions.assertEquals(200, secure.getResponseCode());
+            } finally {
+                secure.disconnect();
+            }
+
+            // The HTTP port still listens (FEs fetch images and journals from it) and redirects GET/POST /api/*.
+            HttpURLConnection plain = (HttpURLConnection) new URL("http://127.0.0.1:" + httpPort
+                    + "/api/bootstrap").openConnection(Proxy.NO_PROXY);
+            plain.setInstanceFollowRedirects(false);
+            try {
+                Assertions.assertEquals(302, plain.getResponseCode());
+                Assertions.assertEquals("https://127.0.0.1:" + httpsPort + "/api/bootstrap",
+                        plain.getHeaderField("Location"));
+            } finally {
+                plain.disconnect();
+            }
+
+            HttpURLConnection plainPost = (HttpURLConnection) new URL("http://127.0.0.1:" + httpPort
+                    + "/api/license/import").openConnection(Proxy.NO_PROXY);
+            plainPost.setRequestMethod("POST");
+            plainPost.setInstanceFollowRedirects(false);
+            try {
+                Assertions.assertEquals(302, plainPost.getResponseCode());
+                Assertions.assertEquals("https://127.0.0.1:" + httpsPort + "/api/license/import",
+                        plainPost.getHeaderField("Location"));
+            } finally {
+                plainPost.disconnect();
+            }
         } finally {
-            plain.disconnect();
+            Config.enable_https = oldEnableHttps;
+            Config.http_port = oldHttpPort;
+            Config.https_port = oldHttpsPort;
+            FeConstants.runningUnitTest = oldUnitTest;
         }
     }
 

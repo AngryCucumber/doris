@@ -14,6 +14,8 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+//
+// Modified for MassDB SQL. See MODIFICATIONS.md for details.
 
 package org.apache.doris.cloud.system;
 
@@ -1072,7 +1074,7 @@ public class CloudSystemInfoService extends SystemInfoService {
                         .filter(i -> i.getTagMap().containsKey(Tag.CLOUD_CLUSTER_NAME))
                         .collect(Collectors.toList());
                 // The larger bakendId the later it was added, the order matters
-                toAdd.sort((x, y) -> (int) (x.getId() - y.getId()));
+                toAdd.sort(Comparator.comparingLong(Backend::getId));
                 updateCloudClusterMapNoLock(toAdd, new ArrayList<>());
             }
 

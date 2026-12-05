@@ -183,6 +183,17 @@ public final class LicenseManager implements AutoCloseable {
         }
     }
 
+    /** Atomic read view for the query hot path, preventing torn reads between snapshot and clock. */
+    private static final class PublishedState {
+        private final LicenseSnapshot snapshot;
+        private final LicenseClock clock;
+
+        private PublishedState(LicenseSnapshot snapshot, LicenseClock clock) {
+            this.snapshot = snapshot;
+            this.clock = clock;
+        }
+    }
+
     private final Host host;
     private final boolean checkpoint;
     private final LicenseClock.TimeSource time;
@@ -201,6 +212,7 @@ public final class LicenseManager implements AutoCloseable {
     private volatile LicenseClock clock;
     private volatile LicenseClockRepair repair;
     private volatile LicenseSnapshot snapshot;
+    private volatile PublishedState published;
     private volatile LicenseVerifier verifier = new LicenseVerifier(Collections.emptyMap());
     private volatile LicenseClockRepairVerifier repairVerifier = new LicenseClockRepairVerifier(Collections.emptyMap());
     private volatile String trustDigest;
@@ -244,6 +256,7 @@ public final class LicenseManager implements AutoCloseable {
         mutations = checkpoint ? null : executor(1, "license-commit");
         snapshot = new LicenseSnapshot(UNINITIALIZED, null, null, null, 0, 0,
                 false, false, false, 0, 0);
+        published = new PublishedState(snapshot, null);
     }
 
     static LicenseClock.Settings clockSettings() {
@@ -612,7 +625,9 @@ public final class LicenseManager implements AutoCloseable {
 
     private LicenseImportPolicy.Context context() {
         Membership members = host.membership();
-        LicenseClock.Reading reading = clock.read();
+        // Use confirmed time so an unconfirmed startup boot-clock jump cannot activate pending renewals
+        // or reject valid imports before NTP sync.
+        LicenseClock.Reading reading = clock.readConfirmed();
         return new LicenseImportPolicy.Context(reading.getTrustedMillis() / 1000, reading.isSuspect(), ready(),
                 members.feNodes, members.beNodes, 0, 0, members.version);
     }
@@ -950,15 +965,14 @@ public final class LicenseManager implements AutoCloseable {
             throw failure("LICENSE_COMMIT_UNCERTAIN", 503, "UNKNOWN", fingerprint);
         }
         try {
-            committedPendingApply = next;
             replay(next);
             if (getAppliedVersion() != next.getVersion()) {
                 throw new IOException("License record was not applied");
             }
-            committedPendingApply = null;
         } catch (IOException | RuntimeException e) {
             // A local application failure cannot undo the acknowledged journal commit.
             // Keep its receipt confirmable and retry this exact record before any later mutation.
+            committedPendingApply = next;
             publishUnavailable();
             throw new LicenseManagementException("LICENSE_COMMITTED_PENDING_APPLY", 202, "COMMITTED",
                     fingerprint, next.getVersion(), getAppliedVersion());
@@ -1068,9 +1082,11 @@ public final class LicenseManager implements AutoCloseable {
         LicenseClockRepair.State clockState = record.clockState();
         // Prepare all fallible metadata/snapshot work before replacing any published facts.
         Membership members = host.membership();
-        boolean complete = recoveryComplete && trustDigest != null
-                && (uncertainCommit == null || record.sameAs(uncertainCommit))
-                && (committedPendingApply == null || record.sameAs(committedPendingApply));
+        boolean clearsUncertain = uncertainCommit == null || reset || record.sameAs(uncertainCommit)
+                || record.getVersion() >= uncertainCommit.getVersion();
+        boolean clearsPendingApply = committedPendingApply == null || reset || record.sameAs(committedPendingApply)
+                || record.getVersion() >= committedPendingApply.getVersion();
+        boolean complete = recoveryComplete && trustDigest != null && clearsUncertain && clearsPendingApply;
         LicenseSnapshot replacement = snapshot(restored.imports, members, complete, restored.invalidSlots);
         LicenseClock currentClock = reset ? null : clock;
         LicenseClock nextClock = currentClock;
@@ -1113,13 +1129,17 @@ public final class LicenseManager implements AutoCloseable {
         if (!record.isComplete()) {
             LOG.warn("License record {} carries the legacy incomplete flag; ignored", record.getVersion());
         }
-        if (record.sameAs(uncertainCommit)) {
+        if (reset) {
+            suspectSinceNanos = Long.MIN_VALUE;
+        }
+        if (uncertainCommit != null && clearsUncertain) {
             uncertainCommit = null;
         }
-        if (record.sameAs(committedPendingApply)) {
+        if (committedPendingApply != null && clearsPendingApply) {
             committedPendingApply = null;
         }
         snapshot = replacement;
+        published = new PublishedState(replacement, nextClock);
         appliedVersion = record.getVersion();
         verifiedState = restored;
     }
@@ -1251,12 +1271,14 @@ public final class LicenseManager implements AutoCloseable {
 
     private synchronized void publish() {
         snapshot = snapshot(imports, host.membership(), ready(), invalidSlots);
+        published = new PublishedState(snapshot, clock);
     }
 
     private synchronized void publishUnavailable() {
         LicenseSnapshot previous = snapshot;
         snapshot = snapshot(imports, new Membership(previous.getRegisteredFe(), previous.getRegisteredBe(),
                 previous.getMembershipVersion()), false, invalidSlots);
+        published = new PublishedState(snapshot, clock);
     }
 
     private static LicenseSnapshot snapshot(LicenseImportState state, Membership members,
@@ -1306,7 +1328,7 @@ public final class LicenseManager implements AutoCloseable {
         }
     }
 
-    public void onMasterStart(boolean pristineBootstrap) {
+    public synchronized void onMasterStart(boolean pristineBootstrap) {
         if (checkpoint) {
             return;
         }
@@ -1315,6 +1337,7 @@ public final class LicenseManager implements AutoCloseable {
         leader = true;
         bootstrapEligible = pristineBootstrap;
         recoveryComplete = true;
+        suspectSinceNanos = Long.MIN_VALUE;
         if (repair != null) {
             repair.beginLeadership();
         }
@@ -1325,9 +1348,10 @@ public final class LicenseManager implements AutoCloseable {
         queueMaintenance();
     }
 
-    public void onNonMaster() {
+    public synchronized void onNonMaster() {
         leadershipGeneration.incrementAndGet();
         leader = false;
+        suspectSinceNanos = Long.MIN_VALUE;
         if (repair != null) {
             repair.endLeadership();
         }
@@ -1590,11 +1614,15 @@ public final class LicenseManager implements AutoCloseable {
             return;
         }
         long now = time.monotonicNanos();
+        int expectedLeadership;
+        long expectedPending;
         synchronized (this) {
             if (now - nextPeerClockCheckNanos < 0 || !peerClockCheckRunning.compareAndSet(false, true)) {
                 return;
             }
             nextPeerClockCheckNanos = now + PEER_CLOCK_CHECK_INTERVAL_NANOS;
+            expectedLeadership = leadershipGeneration.get();
+            expectedPending = current.currentPendingGeneration();
         }
         try {
             verification.execute(() -> {
@@ -1604,8 +1632,9 @@ public final class LicenseManager implements AutoCloseable {
                     // one-hour jump "agreed" and confirm it at once (seen in the 2026-10-23 drill).
                     LicenseClock.PeerVerdict verdict = host.peerClockVerdict(time.wallTimeMillis(),
                             clockSettings.getStartupToleranceMillis());
-                    current.setPeerVerdict(verdict);
-                    if (verdict != LicenseClock.PeerVerdict.UNKNOWN) {
+                    if (leadershipGeneration.get() == expectedLeadership && leader && host.isMaster()
+                            && current.setPeerVerdictIfCurrent(verdict, expectedPending)
+                            && verdict != LicenseClock.PeerVerdict.UNKNOWN) {
                         LOG.warn("License clock peer check: this master's wall clock is {} with the majority of FEs",
                                 verdict == LicenseClock.PeerVerdict.AGREE ? "consistent" : "an outlier compared");
                     }
@@ -1693,10 +1722,10 @@ public final class LicenseManager implements AutoCloseable {
         return snapshot;
     }
 
-    /** The query hot path reads only the published view and allocation-free trusted clock. */
+    /** The query hot path reads only the atomically published view and allocation-free trusted clock. */
     public LicenseQueryStatus queryStatus() {
-        LicenseClock currentClock = clock;
-        return currentClock == null ? LicenseQueryStatus.LICENSE_NOT_READY : snapshot.queryStatus(currentClock);
+        PublishedState state = published;
+        return state.clock == null ? LicenseQueryStatus.LICENSE_NOT_READY : state.snapshot.queryStatus(state.clock);
     }
 
     public Map<String, Object> capability() {

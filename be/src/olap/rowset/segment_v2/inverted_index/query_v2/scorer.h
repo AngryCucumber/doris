@@ -14,9 +14,11 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Modified for MassDB SQL. See MODIFICATIONS.md for details.
 
 #pragma once
 
+#include <limits>
 #include <memory>
 #include <string>
 
@@ -41,6 +43,8 @@ public:
     virtual ~NullBitmapResolver() = default;
     virtual segment_v2::IndexIterator* iterator_for(const Scorer& scorer,
                                                     const std::string& logical_field) const = 0;
+    virtual uint32_t doc_base() const { return 0; }
+    virtual uint32_t doc_limit() const { return std::numeric_limits<uint32_t>::max(); }
 };
 
 class Scorer : public DocSet {

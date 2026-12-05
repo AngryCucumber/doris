@@ -18,6 +18,9 @@
 
 #pragma once
 
+#include <limits>
+
+#include "common/exception.h"
 #include "olap/rowset/segment_v2/inverted_index/query_v2/weight.h"
 
 #ifdef __clang__
@@ -80,12 +83,31 @@ inline uint32_t segment_base(lucene::index::IndexReader* reader, size_t segment_
     return base;
 }
 
+class SubSegmentNullBitmapResolver final : public NullBitmapResolver {
+public:
+    SubSegmentNullBitmapResolver(const NullBitmapResolver* parent, uint32_t base, uint32_t limit)
+            : _parent(parent), _base(base), _limit(limit) {}
+
+    segment_v2::IndexIterator* iterator_for(const Scorer& scorer,
+                                            const std::string& logical_field) const override {
+        return _parent != nullptr ? _parent->iterator_for(scorer, logical_field) : nullptr;
+    }
+
+    uint32_t doc_base() const override { return _base; }
+    uint32_t doc_limit() const override { return _limit; }
+
+private:
+    const NullBitmapResolver* _parent;
+    uint32_t _base;
+    uint32_t _limit;
+};
+
 inline std::shared_ptr<lucene::index::IndexReader> find_segmented_reader(
         const QueryExecutionContext& context, const std::string& binding_key) {
     if (!binding_key.empty()) {
         if (auto it = context.reader_bindings.find(binding_key);
-            it != context.reader_bindings.end()) {
-            return sub_readers(it->second.get()) != nullptr ? it->second : nullptr;
+            it != context.reader_bindings.end() && sub_readers(it->second.get()) != nullptr) {
+            return it->second;
         }
     }
 
@@ -110,17 +132,47 @@ inline std::shared_ptr<lucene::index::IndexReader> find_segmented_reader(
 inline void validate_segment_topology(
         const std::shared_ptr<lucene::index::IndexReader>& reader,
         const std::shared_ptr<lucene::index::IndexReader>& driver_reader) {
-    const auto* segments = sub_readers(reader.get());
-    if (segments == nullptr) {
+    if (!reader || reader.get() == driver_reader.get()) {
         return;
     }
 
     const auto* driver_segments = sub_readers(driver_reader.get());
-    DCHECK(driver_segments != nullptr);
-    DCHECK_EQ(segments->length, driver_segments->length);
+    if (driver_segments == nullptr) {
+        return;
+    }
+
+    const auto* segments = sub_readers(reader.get());
+    if (segments == nullptr) {
+        if (driver_segments->length == 1 && reader->maxDoc() == (*driver_segments)[0]->maxDoc()) {
+            return;
+        }
+        throw Exception(ErrorCode::INVERTED_INDEX_NOT_SUPPORTED,
+                        "Incompatible single-segment and multi-segment inverted index topologies");
+    }
+
+    if (segments->length != driver_segments->length) {
+        throw Exception(ErrorCode::INVERTED_INDEX_NOT_SUPPORTED,
+                        "Incompatible multi-segment inverted index sub-reader counts: {} vs {}",
+                        segments->length, driver_segments->length);
+    }
+
+    const auto* starts = segment_starts(reader.get());
+    const auto* driver_starts = segment_starts(driver_reader.get());
+    uint32_t running_base = 0;
+    uint32_t driver_running_base = 0;
     for (size_t i = 0; i < driver_segments->length; ++i) {
-        DCHECK_EQ(segment_base(reader.get(), i), segment_base(driver_reader.get(), i));
-        DCHECK_EQ((*segments)[i]->maxDoc(), (*driver_segments)[i]->maxDoc());
+        uint32_t base = starts != nullptr ? static_cast<uint32_t>(starts[i]) : running_base;
+        uint32_t driver_base = driver_starts != nullptr ? static_cast<uint32_t>(driver_starts[i])
+                                                        : driver_running_base;
+        int32_t max_doc = (*segments)[i]->maxDoc();
+        int32_t driver_max_doc = (*driver_segments)[i]->maxDoc();
+        if (base != driver_base || max_doc != driver_max_doc) {
+            throw Exception(
+                    ErrorCode::INVERTED_INDEX_NOT_SUPPORTED,
+                    "Incompatible multi-segment inverted index boundaries at sub-segment {}", i);
+        }
+        running_base += static_cast<uint32_t>(max_doc);
+        driver_running_base += static_cast<uint32_t>(driver_max_doc);
     }
 }
 
@@ -142,7 +194,11 @@ inline std::shared_ptr<lucene::index::IndexReader> reader_for_segment(
         const std::shared_ptr<lucene::index::IndexReader>& reader, size_t segment_index) {
     const auto* segments = sub_readers(reader.get());
     if (segments != nullptr) {
-        DCHECK_LT(segment_index, segments->length);
+        if (segment_index >= segments->length) {
+            throw Exception(ErrorCode::INVERTED_INDEX_NOT_SUPPORTED,
+                            "Inverted index sub-segment index {} out of range ({})", segment_index,
+                            segments->length);
+        }
         return non_owning_reader((*segments)[segment_index]);
     }
     return reader;
@@ -196,11 +252,19 @@ void for_each_index_segment(const QueryExecutionContext& context, const std::str
     }
 
     validate_segment_topologies(context, segmented_reader);
+    const auto* starts = segment_starts(segmented_reader.get());
+    uint32_t running_base = 0;
     for (size_t i = 0; i < sub_readers->length; ++i) {
-        auto seg_base = segment_base(segmented_reader.get(), i);
+        uint32_t seg_base = starts != nullptr ? static_cast<uint32_t>(starts[i]) : running_base;
+        uint32_t seg_max_doc = static_cast<uint32_t>((*sub_readers)[i]->maxDoc());
         QueryExecutionContext seg_ctx =
-                create_segment_context(context, i, (*sub_readers)[i]->numDocs(), binding_key);
+                create_segment_context(context, i, seg_max_doc, binding_key);
+        SubSegmentNullBitmapResolver scoped_resolver(context.null_resolver, seg_base, seg_max_doc);
+        if (context.null_resolver != nullptr) {
+            seg_ctx.null_resolver = &scoped_resolver;
+        }
         callback(seg_ctx, seg_base);
+        running_base += seg_max_doc;
     }
 }
 

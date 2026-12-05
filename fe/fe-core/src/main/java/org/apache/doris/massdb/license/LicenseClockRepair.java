@@ -79,7 +79,7 @@ public final class LicenseClockRepair {
             this.repairId = Objects.requireNonNull(repairId, "repairId");
             if (committedVersion < 1 || clockEpoch < 1 || correctedMillis < 0
                     || correctedMillis > LicenseClock.MAX_MILLIS || !LicenseText.matches(keyId, 128, true)
-                    || fingerprint == null || !fingerprint.matches("[0-9a-f]{64}")) {
+                    || !LicenseText.isHex64(fingerprint)) {
                 throw new IllegalArgumentException("Invalid clock repair receipt");
             }
             this.committedVersion = committedVersion;

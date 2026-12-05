@@ -160,6 +160,9 @@ public final class LicenseSqlRedactor {
         if (wordAt(sql, next, "license")) {
             return true;
         }
+        if (wordAt(sql, next, "confirm") && wordAt(sql, skipTrivia(sql, next + 7), "license")) {
+            return true;
+        }
         return certificatePrefix(sql, next);
     }
 

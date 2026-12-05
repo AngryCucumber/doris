@@ -690,6 +690,40 @@ class LicenseClockTest {
         Assertions.assertEquals(time.wall, clock.confirmedNowMillis());
     }
 
+    @Test
+    void clockRepairNeverAdoptsLocalWallClockOnFollowerOrMaster() {
+        FakeTime time = new FakeTime(500_000_000L);
+        LicenseClock clock = new LicenseClock(new LicenseClock.Facts(1, 0, 100_000L, 0), time,
+                new LicenseClock.Settings(5_000, 5_000, 60_000));
+        clock.setEnforced(false);
+        // Simulate a host whose local wall clock jumped far ahead when applying a clock repair (epoch 0 -> 1).
+        time.wall = 9_000_000_000L;
+        Assertions.assertTrue(clock.applyCommitted(new LicenseClock.Facts(2, 1, 200_000L, 1)));
+        Assertions.assertEquals(200_000L, clock.confirmedNowMillis());
+        Assertions.assertEquals(200_000L, clock.readConfirmed().getTrustedMillis());
+        Assertions.assertEquals(200_000L, clock.trustedNowMillis());
+    }
+
+    @Test
+    void staleAsyncPeerAgreeCannotConfirmNewerLoneForwardJump() {
+        FakeTime time = new FakeTime(100_000L);
+        LicenseClock clock = new LicenseClock(new LicenseClock.Facts(1, 0, 100_000L, 0), time,
+                new LicenseClock.Settings(60_000, 5_000, 0));
+        // Jump #1 starts and records pendingGeneration.
+        time.wall += 30_000L;
+        Assertions.assertEquals(LicenseClock.Event.FORWARD_PENDING, clock.observe());
+        long gen1 = clock.currentPendingGeneration();
+        // Jump #1 is corrected back, then a brand-new lone huge jump (#2) occurs.
+        time.wall -= 30_000L;
+        Assertions.assertEquals(LicenseClock.Event.FORWARD_DISCARDED, clock.observe());
+        time.wall += 10 * HOUR;
+        Assertions.assertEquals(LicenseClock.Event.FORWARD_PENDING, clock.observe());
+        // A stale AGREE belonging to gen1 must be ignored and must not confirm jump #2.
+        Assertions.assertFalse(clock.setPeerVerdictIfCurrent(LicenseClock.PeerVerdict.AGREE, gen1));
+        Assertions.assertEquals(LicenseClock.Event.NONE, clock.observe());
+        Assertions.assertEquals(100_000L, clock.confirmedNowMillis());
+    }
+
     private static LicenseClock clock(FakeTime time, long highWater) {
         return new LicenseClock(new LicenseClock.Facts(0, 0, highWater, 0), time, STRICT);
     }

@@ -144,6 +144,9 @@ public class LicenseController extends RestBaseController {
      */
     @GetMapping("/health")
     public ResponseEntity<?> health(HttpServletRequest request, HttpServletResponse response) {
+        if (needRedirect(request.getScheme())) {
+            return failure(403, "HTTPS_REQUIRED", "HTTPS is required when enable_https is enabled", false, false);
+        }
         boolean ready;
         try {
             ready = readyForReads();
@@ -166,6 +169,9 @@ public class LicenseController extends RestBaseController {
     /** Read-only upgrade probe; the existing cluster token does not grant license mutation privileges. */
     @GetMapping("/capability")
     public ResponseEntity<?> capability(HttpServletRequest request, HttpServletResponse response) {
+        if (needRedirect(request.getScheme())) {
+            return failure(403, "HTTPS_REQUIRED", "HTTPS is required when enable_https is enabled", false, false);
+        }
         ConnectContext previous = ConnectContext.get();
         try {
             if (request.getHeader(CLUSTER_TOKEN) != null) {
@@ -188,6 +194,9 @@ public class LicenseController extends RestBaseController {
 
     private ResponseEntity<?> handle(Action action, String identifier,
             HttpServletRequest request, HttpServletResponse response) {
+        if (needRedirect(request.getScheme())) {
+            return failure(403, "HTTPS_REQUIRED", "HTTPS is required when enable_https is enabled", false, false);
+        }
         ConnectContext previous = ConnectContext.get();
         try {
             if (request.getContentLengthLong() > MAX_BODY_BYTES) {

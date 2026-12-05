@@ -14,6 +14,8 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+//
+// Modified for MassDB SQL. See MODIFICATIONS.md for details.
 
 package org.apache.doris.httpv2.config;
 
@@ -48,6 +50,18 @@ public class HttpToHttpsJettyConfig extends AbstractConfiguration {
         mappingGetAPI.setPathSpec("/api/*");
         mappingGetAPI.setMethod("GET");
         handler.addConstraintMapping(mappingGetAPI);
+
+        ConstraintMapping mappingPostAPI = new ConstraintMapping();
+        mappingPostAPI.setConstraint(constraint);
+        mappingPostAPI.setPathSpec("/api/*");
+        mappingPostAPI.setMethod("POST");
+        handler.addConstraintMapping(mappingPostAPI);
+
+        ConstraintMapping mappingPutAPI = new ConstraintMapping();
+        mappingPutAPI.setConstraint(constraint);
+        mappingPutAPI.setPathSpec("/api/*");
+        mappingPutAPI.setMethod("PUT");
+        handler.addConstraintMapping(mappingPutAPI);
 
         ConstraintMapping mappingGetDump = new ConstraintMapping();
         mappingGetDump.setConstraint(constraint);
