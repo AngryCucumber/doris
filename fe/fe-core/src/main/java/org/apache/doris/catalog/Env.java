@@ -5070,9 +5070,35 @@ public class Env {
 
     private volatile StorageMediumMapCache storageMediumMapCache = null;
     private final Object storageMediumMapBuildLock = new Object();
+    private final AtomicLong storageMediumCacheGeneration = new AtomicLong(0L);
 
     public void invalidateStorageMediumMapCache() {
+        storageMediumCacheGeneration.incrementAndGet();
         storageMediumMapCache = null;
+    }
+
+    public long getStorageMediumCacheGeneration() {
+        return storageMediumCacheGeneration.get();
+    }
+
+    /**
+     * Publish a storage medium snapshot collected by PartitionInfoCollector, sharing its full-catalog
+     * scan with tablet reports while still applying any expired SSD cooldown transitions safely.
+     */
+    public void publishStorageMediumMapFromCollector(long expectedGeneration,
+            Map<Long, TStorageMedium> storageMediumMap,
+            Map<Long, Multimap<Long, Long>> changedPartitionsMap,
+            long currentTimeMs) {
+        if (Config.disable_storage_medium_check || Config.storage_medium_map_cache_second <= 0) {
+            return;
+        }
+        applyExpiredStorageMediumTransitions(storageMediumMap, changedPartitionsMap, currentTimeMs);
+        Map<Long, TStorageMedium> immutableMap = Collections.unmodifiableMap(storageMediumMap);
+        synchronized (storageMediumMapBuildLock) {
+            if (storageMediumCacheGeneration.get() == expectedGeneration) {
+                storageMediumMapCache = new StorageMediumMapCache(immutableMap, System.nanoTime());
+            }
+        }
     }
 
     public Map<Long, TStorageMedium> getPartitionIdToStorageMediumMap() {
@@ -5095,9 +5121,12 @@ public class Env {
                 return cache.map;
             }
 
+            long generation = storageMediumCacheGeneration.get();
             Map<Long, TStorageMedium> storageMediumMap =
                     Collections.unmodifiableMap(buildPartitionIdToStorageMediumMap());
-            storageMediumMapCache = new StorageMediumMapCache(storageMediumMap, System.nanoTime());
+            if (storageMediumCacheGeneration.get() == generation) {
+                storageMediumMapCache = new StorageMediumMapCache(storageMediumMap, System.nanoTime());
+            }
             return storageMediumMap;
         }
     }
@@ -5153,6 +5182,12 @@ public class Env {
             } // end for tables
         } // end for dbs
 
+        applyExpiredStorageMediumTransitions(storageMediumMap, changedPartitionsMap, currentTimeMs);
+        return storageMediumMap;
+    }
+
+    private void applyExpiredStorageMediumTransitions(Map<Long, TStorageMedium> storageMediumMap,
+            Map<Long, Multimap<Long, Long>> changedPartitionsMap, long currentTimeMs) {
         // handle data property changed
         for (Long dbId : changedPartitionsMap.keySet()) {
             Database db = getInternalCatalog().getDbNullable(dbId);
@@ -5208,6 +5243,8 @@ public class Env {
                                     partitionInfo.getStoragePolicy(partitionId), Maps.newHashMap());
 
                             editLog.logModifyPartition(info);
+                        } else {
+                            storageMediumMap.put(partitionId, dataProperty.getStorageMedium());
                         }
                     } // end for partitions
                 } finally {
@@ -5215,7 +5252,6 @@ public class Env {
                 }
             } // end for tables
         } // end for dbs
-        return storageMediumMap;
     }
 
     public ConsistencyChecker getConsistencyChecker() {

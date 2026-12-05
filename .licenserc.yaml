@@ -6,8 +6,10 @@ header:
   paths-ignore:
     # Commercial and independent Apache files are validated by check-source-headers.py.
     # BEGIN MassDB separately checked headers
+    - "build-support/check-license-protocol-parity.py"
     - "build-support/check-source-headers.py"
     - "build-support/prepare-product-notices.py"
+    - "build-support/test_license_protocol_parity.py"
     - "build-support/test_product_notices.py"
     - "docker-compose/docker-compose.host.yml"
     - "docker-compose/docker-compose.override.yml"
@@ -52,6 +54,7 @@ header:
     - "fe/fe-core/src/test/java/org/apache/doris/massdb/license/LicenseControllerTest.java"
     - "fe/fe-core/src/test/java/org/apache/doris/massdb/license/LicenseEnvPersistenceTest.java"
     - "fe/fe-core/src/test/java/org/apache/doris/massdb/license/LicenseExternalHttpAdmissionTest.java"
+    - "fe/fe-core/src/test/java/org/apache/doris/massdb/license/LicenseFaultInjectionPropertyTest.java"
     - "fe/fe-core/src/test/java/org/apache/doris/massdb/license/LicenseFeCompatibilityTest.java"
     - "fe/fe-core/src/test/java/org/apache/doris/massdb/license/LicenseFixedVectorTest.java"
     - "fe/fe-core/src/test/java/org/apache/doris/massdb/license/LicenseImportPolicyTest.java"

@@ -637,12 +637,12 @@ public class ReportHandler extends Daemon {
         // db id -> tablet id
         ListMultimap<Long, Long> tabletDeleteFromMeta = LinkedListMultimap.create();
         // tablet ids which both in fe and be
-        Set<Long> tabletFoundInMeta = Sets.newConcurrentHashSet();
+        Set<Long> tabletFoundInMeta = Sets.newHashSetWithExpectedSize(backendTablets.size());
         // storage medium -> tablet id
         ListMultimap<TStorageMedium, Long> tabletMigrationMap = LinkedListMultimap.create();
 
         // partition id -> visible version
-        Map<Long, Long> partitionVersionSyncMap = Maps.newConcurrentMap();
+        Map<Long, Long> partitionVersionSyncMap = Maps.newHashMap();
 
         // dbid -> txn id -> [partition info]
         Map<Long, SetMultimap<Long, TPartitionVersionInfo>> transactionsToPublish = Maps.newHashMap();

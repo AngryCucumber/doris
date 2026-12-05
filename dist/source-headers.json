@@ -12,6 +12,8 @@
     "build-support/prepare-product-notices.py",
     "build-support/test_product_notices.py",
     "build-support/check-source-headers.py",
+    "build-support/check-license-protocol-parity.py",
+    "build-support/test_license_protocol_parity.py",
     "docker/compilation/Dockerfile.ui",
     "tools/backup-restore/massdb_backup.sh",
     "tools/backup-restore/test_massdb_backup.sh",
@@ -61,6 +63,7 @@
     "fe/fe-core/src/test/java/org/apache/doris/massdb/license/LicenseControllerTest.java",
     "fe/fe-core/src/test/java/org/apache/doris/massdb/license/LicenseEnvPersistenceTest.java",
     "fe/fe-core/src/test/java/org/apache/doris/massdb/license/LicenseFeCompatibilityTest.java",
+    "fe/fe-core/src/test/java/org/apache/doris/massdb/license/LicenseFaultInjectionPropertyTest.java",
     "fe/fe-core/src/test/java/org/apache/doris/massdb/license/LicenseSqlCommandTest.java",
     "fe/fe-core/src/test/java/org/apache/doris/massdb/license/LicenseSqlParserTest.java",
     "fe/fe-core/src/test/java/org/apache/doris/massdb/license/LicenseSqlRedactorTest.java",
@@ -239,6 +242,10 @@
     "fe/fe-core/src/main/java/org/apache/doris/load/GroupCommitManager.java": {
       "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
       "notice": "Apache Doris backports #60652, #61555. See MODIFICATIONS.md."
+    },
+    "fe/fe-core/src/main/java/org/apache/doris/master/PartitionInfoCollector.java": {
+      "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",
+      "notice": "Modified for MassDB SQL. See MODIFICATIONS.md for details."
     },
     "fe/fe-core/src/main/java/org/apache/doris/master/ReportHandler.java": {
       "originalHeaderSha256": "aa064bcb8731f4e87d25b5d2754dcfcbc8f0584d0d5cf35fe6316e25f0951dad",

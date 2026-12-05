@@ -41,6 +41,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.HashBasedTable;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.LinkedHashMultimap;
+import com.google.common.collect.LinkedListMultimap;
 import com.google.common.collect.ListMultimap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -184,8 +185,68 @@ public class TabletInvertedIndex {
                 tabletToUpdate, tabletRecoveryMap, start);
     }
 
+    /** Per-chunk private accumulators so parallel report workers never contend on shared locks. */
+    private static final class ChunkReportResult {
+        final ListMultimap<Long, Long> tabletSyncMap = LinkedListMultimap.create();
+        final ListMultimap<Long, Long> tabletDeleteFromMeta = LinkedListMultimap.create();
+        final List<Long> tabletFoundInMeta;
+        final ListMultimap<TStorageMedium, Long> tabletMigrationMap = LinkedListMultimap.create();
+        final Map<Long, SetMultimap<Long, TPartitionVersionInfo>> transactionsToPublish = Maps.newHashMap();
+        final SetMultimap<Long, Long> transactionsToClear = LinkedHashMultimap.create();
+        final ListMultimap<Long, Long> tabletRecoveryMap = LinkedListMultimap.create();
+        final List<TTabletMetaInfo> tabletToUpdate = Lists.newArrayList();
+        final List<Pair<TabletMeta, TTabletInfo>> cooldownTablets = Lists.newArrayList();
+
+        ChunkReportResult(int estimatedSize) {
+            this.tabletFoundInMeta = new ArrayList<>(estimatedSize);
+        }
+
+        void mergeInto(ListMultimap<Long, Long> syncMap,
+                ListMultimap<Long, Long> deleteMap,
+                Set<Long> foundSet,
+                ListMultimap<TStorageMedium, Long> migrationMap,
+                Map<Long, SetMultimap<Long, TPartitionVersionInfo>> publishMap,
+                SetMultimap<Long, Long> clearMap,
+                ListMultimap<Long, Long> recoveryMap,
+                List<TTabletMetaInfo> updateList,
+                List<Pair<TabletMeta, TTabletInfo>> cooldownList) {
+            if (!tabletSyncMap.isEmpty()) {
+                syncMap.putAll(tabletSyncMap);
+            }
+            if (!tabletDeleteFromMeta.isEmpty()) {
+                deleteMap.putAll(tabletDeleteFromMeta);
+            }
+            if (!tabletFoundInMeta.isEmpty()) {
+                foundSet.addAll(tabletFoundInMeta);
+            }
+            if (!tabletMigrationMap.isEmpty()) {
+                migrationMap.putAll(tabletMigrationMap);
+            }
+            if (!transactionsToPublish.isEmpty()) {
+                for (Map.Entry<Long, SetMultimap<Long, TPartitionVersionInfo>> entry
+                        : transactionsToPublish.entrySet()) {
+                    SetMultimap<Long, TPartitionVersionInfo> target = publishMap.computeIfAbsent(
+                            entry.getKey(), k -> LinkedHashMultimap.create());
+                    target.putAll(entry.getValue());
+                }
+            }
+            if (!transactionsToClear.isEmpty()) {
+                clearMap.putAll(transactionsToClear);
+            }
+            if (!tabletRecoveryMap.isEmpty()) {
+                recoveryMap.putAll(tabletRecoveryMap);
+            }
+            if (!tabletToUpdate.isEmpty()) {
+                updateList.addAll(tabletToUpdate);
+            }
+            if (!cooldownTablets.isEmpty()) {
+                cooldownList.addAll(cooldownTablets);
+            }
+        }
+    }
+
     /**
-     * Process tablet report asynchronously using thread pool
+     * Process tablet report asynchronously using thread pool with lock-free per-chunk accumulators.
      */
     private void processTabletReportAsync(long backendId, Map<Long, TTablet> backendTablets,
                                           Map<Long, Long> backendPartitionsVersion,
@@ -205,7 +266,7 @@ public class TabletInvertedIndex {
         // For large tablet counts (40W-50W), we want smaller chunks to maximize parallelism
         // Target: create at least threadPoolSize * 4 tasks for better load balancing
         int totalTablets = replicaMetaWithBackend.size();
-        int threadPoolSize = Config.tablet_report_thread_pool_num;
+        int threadPoolSize = Math.max(1, Config.tablet_report_thread_pool_num);
         int targetTasks = threadPoolSize * 4; // Create 4x tasks as threads for better load balancing
         int chunkSize = Math.max(500, totalTablets / targetTasks);
 
@@ -213,9 +274,20 @@ public class TabletInvertedIndex {
         // so thread pool queue will not be fulled with few large tasks
         int maxChunkSize = 10000;
         chunkSize = Math.min(chunkSize, maxChunkSize);
+        if (totalTablets <= chunkSize) {
+            for (Map.Entry<Long, Replica> entry : replicaMetaWithBackend.entrySet()) {
+                processTabletEntry(backendId, backendTablets, storageMediumMap, tabletSyncMap,
+                        tabletDeleteFromMeta, tabletFoundInMeta, tabletMigrationMap,
+                        transactionsToPublish, transactionsToClear, tabletRecoveryMap,
+                        tabletToUpdate, cooldownTablets, entry);
+            }
+            processPartitionVersions(backendPartitionsVersion, partitionVersionSyncMap);
+            return;
+        }
+
         List<Map.Entry<Long, Replica>> entries = new ArrayList<>(replicaMetaWithBackend.entrySet());
-        List<CompletableFuture<Void>> tabletFutures = new ArrayList<>();
         int estimatedTasks = (totalTablets + chunkSize - 1) / chunkSize;
+        List<CompletableFuture<ChunkReportResult>> tabletFutures = new ArrayList<>(estimatedTasks);
         if (LOG.isDebugEnabled()) {
             LOG.debug("Processing tablet report for backend[{}]: total tablets={}, chunkSize={}, estimated tasks={}",
                     backendId, totalTablets, chunkSize, estimatedTasks);
@@ -225,14 +297,16 @@ public class TabletInvertedIndex {
             final int start = i;
             final int end = Math.min(i + chunkSize, entries.size());
 
-            CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
+            CompletableFuture<ChunkReportResult> future = CompletableFuture.supplyAsync(() -> {
+                ChunkReportResult chunk = new ChunkReportResult(end - start);
                 for (int j = start; j < end; j++) {
                     Map.Entry<Long, Replica> entry = entries.get(j);
-                    processTabletEntry(backendId, backendTablets, storageMediumMap, tabletSyncMap,
-                            tabletDeleteFromMeta, tabletFoundInMeta, tabletMigrationMap,
-                            transactionsToPublish, transactionsToClear, tabletRecoveryMap,
-                            tabletToUpdate, cooldownTablets, entry);
+                    processTabletEntry(backendId, backendTablets, storageMediumMap, chunk.tabletSyncMap,
+                            chunk.tabletDeleteFromMeta, chunk.tabletFoundInMeta, chunk.tabletMigrationMap,
+                            chunk.transactionsToPublish, chunk.transactionsToClear, chunk.tabletRecoveryMap,
+                            chunk.tabletToUpdate, chunk.cooldownTablets, entry);
                 }
+                return chunk;
             }, taskPool);
 
             tabletFutures.add(future);
@@ -243,19 +317,23 @@ public class TabletInvertedIndex {
             processPartitionVersions(backendPartitionsVersion, partitionVersionSyncMap);
         }, taskPool);
 
-        // Wait for all tasks to complete
+        // Wait for all tasks to complete and merge per-chunk results sequentially without locks
         CompletableFuture.allOf(tabletFutures.toArray(new CompletableFuture[0])).join();
+        for (CompletableFuture<ChunkReportResult> future : tabletFutures) {
+            future.join().mergeInto(tabletSyncMap, tabletDeleteFromMeta, tabletFoundInMeta, tabletMigrationMap,
+                    transactionsToPublish, transactionsToClear, tabletRecoveryMap, tabletToUpdate, cooldownTablets);
+        }
         partitionFuture.join();
     }
 
     /**
-     * Process a single tablet entry from backend report
+     * Process a single tablet entry from backend report into caller-owned (thread-local) collections.
      */
     private void processTabletEntry(long backendId, Map<Long, TTablet> backendTablets,
                                      Map<Long, TStorageMedium> storageMediumMap,
                                      ListMultimap<Long, Long> tabletSyncMap,
                                      ListMultimap<Long, Long> tabletDeleteFromMeta,
-                                     Set<Long> tabletFoundInMeta,
+                                     java.util.Collection<Long> tabletFoundInMeta,
                                      ListMultimap<TStorageMedium, Long> tabletMigrationMap,
                                      Map<Long, SetMultimap<Long, TPartitionVersionInfo>> transactionsToPublish,
                                      SetMultimap<Long, Long> transactionsToClear,
@@ -304,9 +382,7 @@ public class TabletInvertedIndex {
 
         // Check if version sync is needed
         if (needSync(replica, backendTabletInfo)) {
-            synchronized (tabletSyncMap) {
-                tabletSyncMap.put(tabletMeta.getDbId(), tabletId);
-            }
+            tabletSyncMap.put(tabletMeta.getDbId(), tabletId);
         }
 
         // Update replica path and schema hash
@@ -315,16 +391,12 @@ public class TabletInvertedIndex {
         // Check if replica needs recovery
         if (needRecover(replica, tabletMeta.getOldSchemaHash(), backendTabletInfo)) {
             logReplicaRecovery(replica, tabletId, backendId, backendTabletInfo);
-            synchronized (tabletRecoveryMap) {
-                tabletRecoveryMap.put(tabletMeta.getDbId(), tabletId);
-            }
+            tabletRecoveryMap.put(tabletMeta.getDbId(), tabletId);
         }
 
         // Handle cooldown policy
         if (Config.enable_storage_policy && backendTabletInfo.isSetCooldownTerm()) {
-            synchronized (cooldownTablets) {
-                cooldownTablets.add(Pair.of(tabletMeta, backendTabletInfo));
-            }
+            cooldownTablets.add(Pair.of(tabletMeta, backendTabletInfo));
             replica.setCooldownMetaId(backendTabletInfo.getCooldownMetaId());
             replica.setCooldownTerm(backendTabletInfo.getCooldownTerm());
         }
@@ -345,9 +417,7 @@ public class TabletInvertedIndex {
         // Add tablet meta info to update list if needed
         if (tabletMetaInfo != null) {
             tabletMetaInfo.setTabletId(tabletId);
-            synchronized (tabletToUpdate) {
-                tabletToUpdate.add(tabletMetaInfo);
-            }
+            tabletToUpdate.add(tabletMetaInfo);
         }
     }
 
@@ -444,9 +514,7 @@ public class TabletInvertedIndex {
                 && isLocal(tabletMeta.getStorageMedium())) {
 
             if (storageMedium != backendTabletInfo.getStorageMedium()) {
-                synchronized (tabletMigrationMap) {
-                    tabletMigrationMap.put(storageMedium, tabletId);
-                }
+                tabletMigrationMap.put(storageMedium, tabletId);
             }
 
             if (storageMedium != tabletMeta.getStorageMedium()) {
@@ -475,9 +543,7 @@ public class TabletInvertedIndex {
         if (LOG.isDebugEnabled()) {
             LOG.debug("backend[{}] does not report tablet[{}-{}]", backendId, tabletId, tabletMeta);
         }
-        synchronized (tabletDeleteFromMeta) {
-            tabletDeleteFromMeta.put(tabletMeta.getDbId(), tabletId);
-        }
+        tabletDeleteFromMeta.put(tabletMeta.getDbId(), tabletId);
     }
 
     /**
@@ -542,9 +608,7 @@ public class TabletInvertedIndex {
         for (Long transactionId : transactionIds) {
             TransactionState transactionState = transactionMgr.getTransactionState(tabletMeta.getDbId(), transactionId);
             if (transactionState == null || transactionState.getTransactionStatus() == TransactionStatus.ABORTED) {
-                synchronized (transactionsToClear) {
-                    transactionsToClear.put(transactionId, tabletMeta.getPartitionId());
-                }
+                transactionsToClear.put(transactionId, tabletMeta.getPartitionId());
                 if (LOG.isDebugEnabled()) {
                     LOG.debug("transaction id [{}] is not valid any more, clear it from backend [{}]",
                             transactionId, backendId);
@@ -601,15 +665,13 @@ public class TabletInvertedIndex {
         TPartitionVersionInfo versionInfo = generatePartitionVersionInfoWhenReport(transactionState,
                 transactionId, tabletMeta, partitionId);
         if (versionInfo != null) {
-            synchronized (transactionsToPublish) {
-                SetMultimap<Long, TPartitionVersionInfo> map = transactionsToPublish.get(
-                        transactionState.getDbId());
-                if (map == null) {
-                    map = LinkedHashMultimap.create();
-                    transactionsToPublish.put(transactionState.getDbId(), map);
-                }
-                map.put(transactionId, versionInfo);
+            SetMultimap<Long, TPartitionVersionInfo> map = transactionsToPublish.get(
+                    transactionState.getDbId());
+            if (map == null) {
+                map = LinkedHashMultimap.create();
+                transactionsToPublish.put(transactionState.getDbId(), map);
             }
+            map.put(transactionId, versionInfo);
         }
     }
 

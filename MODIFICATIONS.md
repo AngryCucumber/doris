@@ -4,6 +4,48 @@ MassDB SQL is derived from Apache Doris. Upstream source baseline: `59de8c4c5240
 
 This inventory describes distribution changes, not a claim that all changes are owned by the company. Original Apache and third-party notices remain applicable. It supplements modification notices within editable files; it does not replace those notices.
 
+## Post-4.0.5 Phase 4 Track A: lock-free tablet report aggregation, protocol parity schema, and FE/BE property tests (2026-12-05)
+
+First architectural track of Phase 4 engineering improvements (zero wire/metadata/API breakage):
+
+- **Lock-free parallel tablet report aggregation & storage-medium cache fusion** (`fe/fe-core/src/main/java/org/apache/doris/catalog/{TabletInvertedIndex,Env}.java`,
+  `fe/fe-core/src/main/java/org/apache/doris/master/{ReportHandler,PartitionInfoCollector}.java`,
+  `fe/fe-core/src/test/java/org/apache/doris/master/ReportHandlerTest.java`, `dist/source-headers.json`):
+  - `TabletInvertedIndex.processTabletReportAsync()`: replace shared `synchronized` collection mutations across parallel
+    worker chunks with per-chunk thread-local `ChunkReportResult` accumulators merged sequentially after
+    `CompletableFuture.allOf().join()`, with a single-chunk fast path when `totalTablets <= chunkSize`.
+  - `ReportHandler.tabletReport()`: switch `tabletFoundInMeta` and `tabletMigrationMap` from concurrent collections to
+    sized plain `HashSet` / `HashMap` now that post-chunk merging runs single-threaded.
+  - `Env` & `PartitionInfoCollector`: fuse background storage-medium map refreshes and expired-SSD transition checks into
+    `PartitionInfoCollector`'s existing per-table `readLock()` loop (keeping OLAP `PartitionCollectInfo` and
+    `isManagedTable()` storage-medium coverage distinct), fenced by a monotonic `storageMediumCacheGeneration` counter so
+    concurrent `ALTER` invalidations cannot be overwritten by stale collector scans.
+  - Add unit tests in `ReportHandlerTest` verifying multi-chunk parallel report aggregation (2,500 tablets across 5
+    chunks) and generation-fenced collector cache publication.
+- **Single Source of Truth license protocol schema & cross-language parity gate** (`dist/license-protocol-schema.json`,
+  `build-support/{check-license-protocol-parity.py,test_license_protocol_parity.py}`, `dist/source-headers.json`,
+  `.licenserc.yaml`):
+  - Define canonical protocol v1 limits, JWS headers, claim sets, trust purposes, query statuses, error codes, safe UI
+    reasons, and forbidden/whitespace Unicode tables in `dist/license-protocol-schema.json`.
+  - Add `check-license-protocol-parity.py` and `test_license_protocol_parity.py` to enforce exact parity across Java FE,
+    Python offline tools, TypeScript UI API, and UI `en-us`/`zh-cn` locales.
+- **Deterministic property-based & fault-injection test suites (FE & BE)** (`fe/fe-core/src/test/java/org/apache/doris/massdb/license/LicenseFaultInjectionPropertyTest.java`,
+  `be/test/vec/function/function_search_test.cpp`):
+  - FE: add 100-seed × 80-step randomized `LicenseClock` transition invariant testing and 25-seed × 50-step 3-FE cluster
+    fault-injection testing (leader failovers, network partitions, follower future-RTC restarts, wall jumps, clock
+    repairs, dropped intermediate journal records) verifying every-step invariants and post-heal 3-node convergence.
+  - BE: add `FunctionSearchTest.TestMultiSegment3VLPropertyEquivalence` testing 40 randomized multi-segment CLucene
+    datasets × 5 randomized Kleene 3VL `AND`/`OR`/`NOT` ASTs (200 queries) against an independent row-by-row SQL 3VL
+    reference oracle under ASAN/LSAN.
+- **Validation**:
+  - **FE**: `mvn -o checkstyle:check -pl fe-core` 0 violations; `ReportHandlerTest`, `CloudReportHandlerTest`,
+    `LicenseFaultInjectionPropertyTest`, `LicenseClockTest`, and `LicenseManagerTest` 115/115 passing.
+  - **BE**: `doris_be_test --gtest_filter='FunctionSearchTest.*'` under ASAN/LSAN 72/72 passing (0 leaks;
+    `TestMultiSegment3VLPropertyEquivalence` 498 ms); `clang-format --dry-run --Werror` clean.
+  - **Protocol Parity & Compliance**: `check-license-protocol-parity.py` clean; `test_license_protocol_parity.py` 4/4
+    passing; `check-source-headers.py` clean (`0 pending, 4 independent Apache, 101 company commercial, 141 upstream`);
+    `git diff --check` clean.
+
 ## Post-4.0.5 Phase 3: offline license issuer, release probes, and FE stall collector hardening (2026-12-05)
 
 Third phase of engineering review remediation hardening offline operational tooling and cross-language verification

@@ -21,7 +21,9 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <functional>
 #include <memory>
+#include <random>
 #include <roaring/roaring.hh>
 #include <unordered_map>
 
@@ -2380,6 +2382,201 @@ TEST_F(FunctionSearchTest, TestMultiSegmentIncompatibleTopologyRejected) {
     EXPECT_TRUE(io::global_local_filesystem()->delete_directory(dir_3).ok());
     EXPECT_TRUE(io::global_local_filesystem()->delete_directory(dir_2).ok());
     EXPECT_TRUE(io::global_local_filesystem()->delete_directory(dir_1).ok());
+}
+
+TEST_F(FunctionSearchTest, TestMultiSegment3VLPropertyEquivalence) {
+    namespace qv2 = segment_v2::inverted_index::query_v2;
+    enum Tri : uint8_t { TRI_FALSE = 0, TRI_TRUE = 1, TRI_NULL = 2 };
+
+    struct ExprNode {
+        enum Kind { LEAF, OP_NOT, OP_AND, OP_OR } kind;
+        int field = 0; // 0=a, 1=b, 2=c
+        std::vector<ExprNode> children;
+    };
+
+    const std::string field_names[3] = {"a", "b", "c"};
+    const std::wstring wfield_names[3] = {L"a", L"b", L"c"};
+    const std::string match_tokens[3] = {"foo", "bar", "baz"};
+    const std::wstring wmatch_tokens[3] = {L"foo", L"bar", L"baz"};
+    const std::string binding_keys[3] = {"a#0", "b#0", "c#0"};
+
+    std::function<Tri(const ExprNode&, const std::vector<std::vector<Tri>>&, size_t)> eval_oracle =
+            [&](const ExprNode& node, const std::vector<std::vector<Tri>>& rows,
+                size_t row) -> Tri {
+        switch (node.kind) {
+        case ExprNode::LEAF:
+            return rows[node.field][row];
+        case ExprNode::OP_NOT: {
+            Tri v = eval_oracle(node.children[0], rows, row);
+            return v == TRI_NULL ? TRI_NULL : (v == TRI_TRUE ? TRI_FALSE : TRI_TRUE);
+        }
+        case ExprNode::OP_AND: {
+            bool any_null = false;
+            for (const auto& child : node.children) {
+                Tri v = eval_oracle(child, rows, row);
+                if (v == TRI_FALSE) {
+                    return TRI_FALSE;
+                }
+                if (v == TRI_NULL) {
+                    any_null = true;
+                }
+            }
+            return any_null ? TRI_NULL : TRI_TRUE;
+        }
+        case ExprNode::OP_OR: {
+            bool any_null = false;
+            for (const auto& child : node.children) {
+                Tri v = eval_oracle(child, rows, row);
+                if (v == TRI_TRUE) {
+                    return TRI_TRUE;
+                }
+                if (v == TRI_NULL) {
+                    any_null = true;
+                }
+            }
+            return any_null ? TRI_NULL : TRI_FALSE;
+        }
+        }
+        return TRI_FALSE;
+    };
+
+    std::function<ExprNode(std::mt19937&, int)> random_expr = [&](std::mt19937& rng,
+                                                                  int depth) -> ExprNode {
+        if (depth >= 2 || (depth > 0 && rng() % 3 == 0)) {
+            ExprNode leaf;
+            leaf.kind = ExprNode::LEAF;
+            leaf.field = static_cast<int>(rng() % 3);
+            return leaf;
+        }
+        int kind_pick = static_cast<int>(rng() % 3);
+        ExprNode node;
+        if (kind_pick == 0) {
+            node.kind = ExprNode::OP_NOT;
+            node.children.push_back(random_expr(rng, depth + 1));
+        } else {
+            node.kind = (kind_pick == 1) ? ExprNode::OP_AND : ExprNode::OP_OR;
+            int arity = 2 + static_cast<int>(rng() % 2); // 2 or 3 children
+            for (int c = 0; c < arity; ++c) {
+                node.children.push_back(random_expr(rng, depth + 1));
+            }
+        }
+        return node;
+    };
+
+    auto ctx = std::make_shared<IndexQueryContext>();
+    ctx->collection_statistics = std::make_shared<CollectionStatistics>();
+    ctx->collection_similarity = std::make_shared<CollectionSimilarity>();
+
+    std::function<std::pair<qv2::QueryPtr, std::string>(const ExprNode&)> build_query =
+            [&](const ExprNode& node) -> std::pair<qv2::QueryPtr, std::string> {
+        if (node.kind == ExprNode::LEAF) {
+            return {std::make_shared<qv2::TermQuery>(ctx, wfield_names[node.field],
+                                                     wmatch_tokens[node.field]),
+                    binding_keys[node.field]};
+        }
+        qv2::OperatorType op = node.kind == ExprNode::OP_NOT
+                                       ? qv2::OperatorType::OP_NOT
+                                       : (node.kind == ExprNode::OP_AND ? qv2::OperatorType::OP_AND
+                                                                        : qv2::OperatorType::OP_OR);
+        qv2::OperatorBooleanQueryBuilder builder(op);
+        for (const auto& child : node.children) {
+            auto [child_query, child_binding] = build_query(child);
+            builder.add(child_query, child_binding);
+        }
+        return {builder.build(), ""};
+    };
+
+    std::unique_ptr<segment_v2::InvertedIndexQueryCache> cache(
+            segment_v2::InvertedIndexQueryCache::create_global_cache(4 * 1024 * 1024));
+    std::mt19937 rng(0x5EED3D1Au);
+
+    // 40 randomized multi-segment datasets x 5 randomized Kleene 3VL ASTs = 200 property checks.
+    for (int dataset = 0; dataset < 40; ++dataset) {
+        size_t num_rows = 7 + (rng() % 19);                 // 7..25 rows
+        int max_buffered = 2 + static_cast<int>(rng() % 5); // 2..6 docs per CLucene sub-segment
+
+        std::vector<std::vector<Tri>> truth(3, std::vector<Tri>(num_rows));
+        std::vector<std::vector<std::string>> texts(3, std::vector<std::string>(num_rows));
+        std::shared_ptr<roaring::Roaring> null_bms[3];
+        for (int f = 0; f < 3; ++f) {
+            null_bms[f] = std::make_shared<roaring::Roaring>();
+            for (size_t r = 0; r < num_rows; ++r) {
+                Tri val = static_cast<Tri>(rng() % 3);
+                truth[f][r] = val;
+                if (val == TRI_TRUE) {
+                    texts[f][r] = match_tokens[f];
+                } else if (val == TRI_FALSE) {
+                    texts[f][r] = "miss";
+                } else {
+                    texts[f][r] = "";
+                    null_bms[f]->add(static_cast<uint32_t>(r));
+                }
+            }
+        }
+
+        std::string dirs[3];
+        std::shared_ptr<lucene::index::IndexReader> readers[3];
+        for (int f = 0; f < 3; ++f) {
+            dirs[f] = "./ut_dir/function_search_prop_" + std::to_string(dataset) + "_" +
+                      field_names[f];
+            readers[f] =
+                    create_multi_segment_reader(dirs[f], field_names[f], texts[f], max_buffered);
+            ASSERT_NE(qv2::sub_readers(readers[f].get()), nullptr);
+            ASSERT_GE(qv2::sub_readers(readers[f].get())->length, 2);
+        }
+
+        StaticNullIterator iter_a(cache.get(), "a", null_bms[0]);
+        StaticNullIterator iter_b(cache.get(), "b", null_bms[1]);
+        StaticNullIterator iter_c(cache.get(), "c", null_bms[2]);
+        MapNullResolver resolver({{"a", &iter_a}, {"b", &iter_b}, {"c", &iter_c}});
+
+        qv2::QueryExecutionContext exec_ctx;
+        exec_ctx.segment_num_rows = static_cast<uint32_t>(num_rows);
+        exec_ctx.readers = {readers[0], readers[1], readers[2]};
+        for (int f = 0; f < 3; ++f) {
+            exec_ctx.reader_bindings[binding_keys[f]] = readers[f];
+            exec_ctx.field_reader_bindings[wfield_names[f]] = readers[f];
+            exec_ctx.binding_fields[binding_keys[f]] = {field_names[f], field_names[f],
+                                                        wfield_names[f]};
+        }
+        exec_ctx.null_resolver = &resolver;
+
+        for (int q = 0; q < 5; ++q) {
+            ExprNode expr = random_expr(rng, 0);
+            auto [query, root_binding] = build_query(expr);
+            auto weight = query->weight(false);
+
+            auto true_bm = std::make_shared<roaring::Roaring>();
+            auto null_bm = std::make_shared<roaring::Roaring>();
+            qv2::collect_multi_segment_doc_set(weight, exec_ctx, root_binding, true_bm, nullptr,
+                                               false, null_bm);
+            InvertedIndexResultBitmap res(true_bm, null_bm);
+            res.mask_out_null();
+
+            roaring::Roaring expected_true;
+            roaring::Roaring expected_null;
+            for (size_t r = 0; r < num_rows; ++r) {
+                Tri expected = eval_oracle(expr, truth, r);
+                if (expected == TRI_TRUE) {
+                    expected_true.add(static_cast<uint32_t>(r));
+                } else if (expected == TRI_NULL) {
+                    expected_null.add(static_cast<uint32_t>(r));
+                }
+            }
+            EXPECT_EQ(expected_true, *res.get_data_bitmap())
+                    << "TRUE bitmap mismatch at dataset=" << dataset << " query=" << q;
+            EXPECT_EQ(expected_null, *res.get_null_bitmap())
+                    << "NULL bitmap mismatch at dataset=" << dataset << " query=" << q;
+            EXPECT_TRUE((*res.get_data_bitmap() & *res.get_null_bitmap()).isEmpty())
+                    << "TRUE and NULL overlap at dataset=" << dataset << " query=" << q;
+        }
+
+        exec_ctx = {};
+        for (int f = 0; f < 3; ++f) {
+            readers[f].reset();
+            EXPECT_TRUE(io::global_local_filesystem()->delete_directory(dirs[f]).ok());
+        }
+    }
 }
 
 } // namespace doris::vectorized

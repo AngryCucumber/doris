@@ -14,24 +14,32 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Modified for MassDB SQL. See MODIFICATIONS.md for details.
 
 package org.apache.doris.master;
 
+import org.apache.doris.catalog.DataProperty;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MysqlCompatibleDatabase;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TabletInvertedIndex;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.util.MasterDaemon;
+import org.apache.doris.thrift.TStorageMedium;
 
+import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Multimap;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 public class PartitionInfoCollector extends MasterDaemon {
 
@@ -69,7 +77,14 @@ public class PartitionInfoCollector extends MasterDaemon {
     private void updatePartitionCollectInfo() {
         Env env = Env.getCurrentEnv();
         TabletInvertedIndex tabletInvertedIndex = env.getTabletInvertedIndex();
-        ImmutableMap.Builder builder = ImmutableMap.builder();
+        ImmutableMap.Builder<Long, PartitionCollectInfo> builder = ImmutableMap.builder();
+        boolean collectStorageMedium = !Config.disable_storage_medium_check
+                && Config.storage_medium_map_cache_second > 0;
+        long cacheGeneration = collectStorageMedium ? env.getStorageMediumCacheGeneration() : 0L;
+        long currentTimeMs = System.currentTimeMillis();
+        Map<Long, TStorageMedium> storageMediumMap = collectStorageMedium ? new HashMap<>() : null;
+        Map<Long, Multimap<Long, Long>> changedPartitionsMap = collectStorageMedium ? new HashMap<>() : null;
+        boolean storageMediumComplete = collectStorageMedium;
         List<Long> dbIdList = env.getInternalCatalog().getDbIds();
         for (Long dbId : dbIdList) {
             Database db = env.getInternalCatalog().getDbNullable(dbId);
@@ -83,19 +98,38 @@ public class PartitionInfoCollector extends MasterDaemon {
             try {
                 int partitionInMemoryCount = 0;
                 for (Table table : db.getTables()) {
-                    if (table.getType() != Table.TableType.OLAP) {
+                    boolean isOlap = table.getType() == Table.TableType.OLAP;
+                    boolean isManaged = table.isManagedTable();
+                    if (!isOlap && !isManaged) {
                         continue;
                     }
                     table.readLock();
                     try {
                         OlapTable olapTable = (OlapTable) table;
+                        PartitionInfo partitionInfo = olapTable.getPartitionInfo();
                         for (Partition partition : olapTable.getAllPartitions()) {
-                            boolean isInMemory = olapTable.getPartitionInfo().getIsInMemory(partition.getId());
-                            if (isInMemory) {
-                                partitionInMemoryCount++;
+                            long partitionId = partition.getId();
+                            if (isOlap) {
+                                boolean isInMemory = partitionInfo.getIsInMemory(partitionId);
+                                if (isInMemory) {
+                                    partitionInMemoryCount++;
+                                }
+                                builder.put(partitionId,
+                                        new PartitionCollectInfo(partition.getVisibleVersion(), isInMemory));
                             }
-                            builder.put(partition.getId(),
-                                    new PartitionCollectInfo(partition.getVisibleVersion(), isInMemory));
+                            if (storageMediumComplete && isManaged) {
+                                DataProperty dataProperty = partitionInfo.getDataProperty(partitionId);
+                                if (dataProperty != null) {
+                                    if (dataProperty.getStorageMedium() == TStorageMedium.SSD
+                                            && dataProperty.getCooldownTimeMs() < currentTimeMs) {
+                                        Multimap<Long, Long> multimap = changedPartitionsMap.computeIfAbsent(
+                                                dbId, k -> HashMultimap.create());
+                                        multimap.put(table.getId(), partitionId);
+                                    } else {
+                                        storageMediumMap.put(partitionId, dataProperty.getStorageMedium());
+                                    }
+                                }
+                            }
                         }
                     } finally {
                         table.readUnlock();
@@ -106,9 +140,14 @@ public class PartitionInfoCollector extends MasterDaemon {
                             db.getFullName(), partitionInMemoryCount);
                 }
             } catch (Exception e) {
+                storageMediumComplete = false;
                 LOG.warn("Update database[" + db.getFullName() + "] partition in memory info failed", e);
             }
         }
         tabletInvertedIndex.setPartitionCollectInfoMap(builder.build());
+        if (storageMediumComplete) {
+            env.publishStorageMediumMapFromCollector(
+                    cacheGeneration, storageMediumMap, changedPartitionsMap, currentTimeMs);
+        }
     }
 }

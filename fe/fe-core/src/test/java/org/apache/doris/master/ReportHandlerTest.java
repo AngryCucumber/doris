@@ -13,23 +13,42 @@
 package org.apache.doris.master;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.Replica;
+import org.apache.doris.catalog.Replica.ReplicaState;
+import org.apache.doris.catalog.TabletInvertedIndex;
+import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.cooldown.CooldownConf;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TBackend;
 import org.apache.doris.thrift.TMasterResult;
+import org.apache.doris.thrift.TPartitionVersionInfo;
 import org.apache.doris.thrift.TReportRequest;
 import org.apache.doris.thrift.TStatusCode;
+import org.apache.doris.thrift.TStorageMedium;
+import org.apache.doris.thrift.TTablet;
+import org.apache.doris.thrift.TTabletInfo;
+import org.apache.doris.thrift.TTabletMetaInfo;
 import org.apache.doris.thrift.TTaskType;
 
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.LinkedHashMultimap;
+import com.google.common.collect.LinkedListMultimap;
+import com.google.common.collect.ListMultimap;
+import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.SetMultimap;
+import com.google.common.collect.Sets;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -173,5 +192,122 @@ public class ReportHandlerTest {
         Assert.assertNotNull(takenTask);
         long reportVersion = Deencapsulation.getField(takenTask, "reportVersion");
         Assert.assertEquals(11L, reportVersion);
+    }
+
+    @Test
+    public void testMultiChunkTabletReportLockFreeAggregation() {
+        TabletInvertedIndex invertedIndex = new TabletInvertedIndex();
+        long backendId = 40001L;
+        long dbId = 100L;
+        long tableId = 200L;
+        long partitionId = 300L;
+        long indexId = 400L;
+        int totalTablets = 2500; // Exceeds 500-tablet chunk floor to exercise parallel chunk workers.
+
+        Map<Long, TTablet> backendTablets = Maps.newHashMapWithExpectedSize(totalTablets);
+        int expectedFound = 0;
+        int expectedDeleted = 0;
+        int expectedMigration = 0;
+        for (int i = 0; i < totalTablets; i++) {
+            long tabletId = 100000L + i;
+            long replicaId = 200000L + i;
+            TabletMeta meta = new TabletMeta(dbId, tableId, partitionId, indexId, 1, TStorageMedium.SSD);
+            invertedIndex.addTablet(tabletId, meta);
+            Replica replica = new Replica(replicaId, backendId, 1L, 1, 0L, 0L, 0L, ReplicaState.NORMAL, -1L, 1L);
+            invertedIndex.addReplica(tabletId, replica);
+
+            if (i % 10 == 0) {
+                expectedDeleted++;
+                continue;
+            }
+            expectedFound++;
+            TTabletInfo info = new TTabletInfo();
+            info.setTabletId(tabletId);
+            info.setSchemaHash(1);
+            info.setVersion(1L);
+            info.setTotalVersionCount(1L);
+            info.setReplicaId(replicaId);
+            info.setPartitionId(partitionId);
+            info.setUsed(true);
+            info.setIsInMemory(false);
+            if (i % 5 == 1) {
+                info.setStorageMedium(TStorageMedium.SSD);
+                expectedMigration++;
+            } else {
+                info.setStorageMedium(TStorageMedium.HDD);
+            }
+            TTablet tablet = new TTablet();
+            tablet.setTabletInfos(Collections.singletonList(info));
+            backendTablets.put(tabletId, tablet);
+        }
+
+        invertedIndex.setPartitionCollectInfoMap(ImmutableMap.of(
+                partitionId, new PartitionInfoCollector.PartitionCollectInfo(5L, false)));
+        Map<Long, Long> backendPartitionsVersion = Collections.singletonMap(partitionId, 2L);
+        Map<Long, TStorageMedium> storageMediumMap = Collections.singletonMap(partitionId, TStorageMedium.HDD);
+
+        ListMultimap<Long, Long> tabletSyncMap = LinkedListMultimap.create();
+        ListMultimap<Long, Long> tabletDeleteFromMeta = LinkedListMultimap.create();
+        Set<Long> tabletFoundInMeta = Sets.newHashSetWithExpectedSize(backendTablets.size());
+        ListMultimap<TStorageMedium, Long> tabletMigrationMap = LinkedListMultimap.create();
+        Map<Long, Long> partitionVersionSyncMap = Maps.newHashMap();
+        Map<Long, SetMultimap<Long, TPartitionVersionInfo>> transactionsToPublish = Maps.newHashMap();
+        SetMultimap<Long, Long> transactionsToClear = LinkedHashMultimap.create();
+        ListMultimap<Long, Long> tabletRecoveryMap = LinkedListMultimap.create();
+        List<TTabletMetaInfo> tabletToUpdate = Lists.newArrayList();
+        List<CooldownConf> cooldownConfToPush = Lists.newArrayList();
+        List<CooldownConf> cooldownConfToUpdate = Lists.newArrayList();
+
+        boolean originalDisableCheck = Config.disable_storage_medium_check;
+        Config.disable_storage_medium_check = false;
+        try {
+            invertedIndex.tabletReport(backendId, backendTablets, backendPartitionsVersion, storageMediumMap,
+                    tabletSyncMap, tabletDeleteFromMeta, tabletFoundInMeta, tabletMigrationMap,
+                    partitionVersionSyncMap, transactionsToPublish, transactionsToClear, tabletRecoveryMap,
+                    tabletToUpdate, cooldownConfToPush, cooldownConfToUpdate);
+        } finally {
+            Config.disable_storage_medium_check = originalDisableCheck;
+        }
+
+        Assert.assertEquals(expectedFound, tabletFoundInMeta.size());
+        Assert.assertEquals(expectedDeleted, tabletDeleteFromMeta.size());
+        Assert.assertEquals(expectedMigration, tabletMigrationMap.get(TStorageMedium.HDD).size());
+        Assert.assertEquals(Long.valueOf(5L), partitionVersionSyncMap.get(partitionId));
+    }
+
+    @Test
+    public void testStorageMediumCollectorPublishRespectsInvalidationGeneration() {
+        int originalCacheSec = Config.storage_medium_map_cache_second;
+        boolean originalDisableCheck = Config.disable_storage_medium_check;
+        Config.storage_medium_map_cache_second = 60;
+        Config.disable_storage_medium_check = false;
+        try {
+            Env env = Env.getCurrentEnv();
+            env.invalidateStorageMediumMapCache();
+            long gen1 = env.getStorageMediumCacheGeneration();
+            Map<Long, TStorageMedium> first = new HashMap<>();
+            first.put(9001L, TStorageMedium.SSD);
+            env.publishStorageMediumMapFromCollector(gen1, first, Collections.emptyMap(), System.currentTimeMillis());
+            Assert.assertEquals(TStorageMedium.SSD, env.getPartitionIdToStorageMediumMap().get(9001L));
+
+            // Simulate concurrent ALTER invalidation before an older collector scan finishes.
+            env.invalidateStorageMediumMapCache();
+            long gen2 = env.getStorageMediumCacheGeneration();
+            Assert.assertTrue(gen2 > gen1);
+
+            Map<Long, TStorageMedium> stale = new HashMap<>();
+            stale.put(9001L, TStorageMedium.HDD);
+            env.publishStorageMediumMapFromCollector(gen1, stale, Collections.emptyMap(), System.currentTimeMillis());
+            Assert.assertNull(Deencapsulation.getField(env, "storageMediumMapCache"));
+
+            // Publishing with the current generation populates the cache cleanly.
+            Map<Long, TStorageMedium> fresh = new HashMap<>();
+            fresh.put(9001L, TStorageMedium.HDD);
+            env.publishStorageMediumMapFromCollector(gen2, fresh, Collections.emptyMap(), System.currentTimeMillis());
+            Assert.assertEquals(TStorageMedium.HDD, env.getPartitionIdToStorageMediumMap().get(9001L));
+        } finally {
+            Config.storage_medium_map_cache_second = originalCacheSec;
+            Config.disable_storage_medium_check = originalDisableCheck;
+        }
     }
 }
