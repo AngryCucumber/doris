@@ -410,4 +410,88 @@ TEST(ToStringMethodTest, ExtremeSize4MiBAnd10kElementArrayRfc8259Test) {
         ASSERT_TRUE(doc[0][0][0][1].IsNull());
     }
 }
+
+TEST(ToStringMethodTest, M11Integration16MiBNestedAnd100kRowsAsanStressTest) {
+    auto str_type = std::make_shared<DataTypeString>();
+    auto nullable_str = std::make_shared<DataTypeNullable>(str_type);
+    auto arr_type = std::make_shared<DataTypeArray>(nullable_str);
+    auto nested_type =
+            std::make_shared<DataTypeArray>(std::make_shared<DataTypeNullable>(arr_type));
+    DataTypeSerDe::FormatOptions opts;
+    opts.escape_nested_string_to_json = true;
+
+    // 1. 16 MiB single-element nested ARRAY<ARRAY<STRING>> containing all ASCII 0x00..0x1F controls.
+    std::string sixteen_mib;
+    sixteen_mib.reserve(16 * 1024 * 1024 + 64);
+    for (int c = 0; c < 0x20; ++c) {
+        sixteen_mib.push_back(static_cast<char>(c));
+    }
+    const std::string pattern = "m11_asan_\"quote\"_\\slash_\n\r\t_中文🚀_";
+    while (sixteen_mib.size() < 16 * 1024 * 1024) {
+        sixteen_mib += pattern;
+    }
+    {
+        Array inner;
+        inner.push_back(Field::create_field<TYPE_STRING>(sixteen_mib));
+        inner.push_back(Field());
+        Array outer;
+        outer.push_back(Field::create_field<TYPE_ARRAY>(inner));
+        auto col = nested_type->create_column();
+        col->insert(Field::create_field<TYPE_ARRAY>(outer));
+        auto out = ColumnString::create();
+        BufferWritable bw(*out);
+        nested_type->get_serde()->to_string(*col, 0, bw, opts);
+        bw.commit();
+        std::string encoded = out->get_data_at(0).to_string();
+        rapidjson::Document doc;
+        doc.Parse(encoded.data(), encoded.size());
+        ASSERT_FALSE(doc.HasParseError());
+        ASSERT_TRUE(doc.IsArray());
+        ASSERT_EQ(1u, doc.Size());
+        ASSERT_EQ(2u, doc[0].Size());
+        ASSERT_EQ(sixteen_mib.size(), doc[0][0].GetStringLength());
+        ASSERT_EQ(0, memcmp(sixteen_mib.data(), doc[0][0].GetString(), sixteen_mib.size()));
+        ASSERT_TRUE(doc[0][1].IsNull());
+    }
+
+    // 2. 100,000-row nested array MySQL RFC 8259 serialization stress under ASAN/LSAN/UBSAN.
+    {
+        auto col = arr_type->create_column();
+        constexpr size_t kRows = 100000;
+        for (size_t r = 0; r < kRows; ++r) {
+            Array row_arr;
+            std::string s = "row_" + std::to_string(r) + "_\"q\"\\b\n";
+            s.push_back(static_cast<char>(r % 0x20));
+            row_arr.push_back(Field::create_field<TYPE_STRING>(s));
+            if (r % 5 == 0) {
+                row_arr.push_back(Field());
+            }
+            col->insert(Field::create_field<TYPE_ARRAY>(row_arr));
+        }
+        auto out = ColumnString::create();
+        for (size_t r = 0; r < kRows; ++r) {
+            BufferWritable bw(*out);
+            arr_type->get_serde()->to_string(*col, r, bw, opts);
+            bw.commit();
+            // Sample-verify 200 evenly spaced rows plus first and last rows via rapidjson.
+            if (r == 0 || r == kRows - 1 || r % 500 == 0) {
+                StringRef ref = out->get_data_at(r);
+                rapidjson::Document doc;
+                doc.Parse(ref.data, ref.size);
+                ASSERT_FALSE(doc.HasParseError());
+                ASSERT_TRUE(doc.IsArray());
+                std::string exp = "row_" + std::to_string(r) + "_\"q\"\\b\n";
+                exp.push_back(static_cast<char>(r % 0x20));
+                ASSERT_EQ(exp, std::string(doc[0].GetString(), doc[0].GetStringLength()));
+                if (r % 5 == 0) {
+                    ASSERT_EQ(2u, doc.Size());
+                    ASSERT_TRUE(doc[1].IsNull());
+                } else {
+                    ASSERT_EQ(1u, doc.Size());
+                }
+            }
+        }
+        ASSERT_EQ(kRows, out->size());
+    }
+}
 } // namespace doris::vectorized

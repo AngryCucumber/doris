@@ -284,6 +284,7 @@ class ClusterHarnessConfigTest(unittest.TestCase):
                 log_dir=home / "log",
                 gc_mode="zgc",
                 heap_mb=2048,
+                extra_java_opts="-Dmassdb.drill.clockOffsetFile=/tmp/off.txt",
                 extra_conf={"massdb_license_image_gate_mode": "capability"},
             )
             conf = render_fe_conf(fe, "/usr/lib/jvm/jdk-17.0.2")
@@ -291,6 +292,7 @@ class ClusterHarnessConfigTest(unittest.TestCase):
             self.assertIn("-XX:NativeMemoryTracking=detail", conf)
             self.assertIn("-XX:+HeapDumpOnOutOfMemoryError", conf)
             self.assertIn("-Xlog:gc*,safepoint:file=", conf)
+            self.assertIn("-Dmassdb.drill.clockOffsetFile=/tmp/off.txt", conf)
             self.assertIn("massdb_license_image_gate_mode = capability", conf)
 
             g1_opts = build_fe_java_opts("g1", 1024, home / "log")

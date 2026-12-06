@@ -16,6 +16,7 @@ under .build-records/backtest-runs/<run_id>/, and removes private keys on cleanu
 """
 
 import dataclasses
+import datetime as dt
 import json
 import os
 from pathlib import Path
@@ -96,7 +97,7 @@ class EphemeralTrustBundle:
         self.keys[name] = kp
         return kp
 
-    def build(self) -> Path:
+    def build(self, enable_drill_clock_offset: bool = False) -> Path:
         """Generate ephemeral Ed25519 keypairs and package run-local doris-fe-ephemeral.jar."""
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -110,11 +111,12 @@ class EphemeralTrustBundle:
         self._keygen("K3", "ephem-lic-3", "license")
 
         # Substitute ONLY the six BUILT_IN_* constants in a temporary copy of LicenseTrustStore.java.
-        src_orig = (
+        lic_pkg_dir = (
             self.repo_root
             / "fe" / "fe-core" / "src" / "main" / "java"
-            / "org" / "apache" / "doris" / "massdb" / "license" / "LicenseTrustStore.java"
+            / "org" / "apache" / "doris" / "massdb" / "license"
         )
+        src_orig = lic_pkg_dir / "LicenseTrustStore.java"
         src_text = src_orig.read_text(encoding="utf-8")
         replacements = [
             ("BUILT_IN_LICENSE_KID", k1.kid),
@@ -137,6 +139,38 @@ class EphemeralTrustBundle:
         classes_dir.mkdir(parents=True, exist_ok=True)
         temp_java = src_dir / "LicenseTrustStore.java"
         temp_java.write_text(src_text, encoding="utf-8")
+        compile_files = [str(temp_java)]
+
+        if enable_drill_clock_offset:
+            clock_src = (lic_pkg_dir / "LicenseClock.java").read_text(encoding="utf-8")
+            clock_hook = (
+                "String p = System.getProperty(\"massdb.drill.clockOffsetFile\");\n"
+                "            if (p != null && !p.isEmpty()) {\n"
+                "                try {\n"
+                "                    java.nio.file.Path fp = java.nio.file.Paths.get(p);\n"
+                "                    if (java.nio.file.Files.isRegularFile(fp)) {\n"
+                "                        String raw = new String(java.nio.file.Files.readAllBytes(fp), "
+                "java.nio.charset.StandardCharsets.UTF_8).trim();\n"
+                "                        if (!raw.isEmpty()) {\n"
+                "                            return System.currentTimeMillis() + Long.parseLong(raw);\n"
+                "                        }\n"
+                "                    }\n"
+                "                } catch (Exception ignored) {\n"
+                "                }\n"
+                "            }\n"
+                "            return System.currentTimeMillis();"
+            )
+            clock_updated, clk_count = re.subn(
+                r"return System\.currentTimeMillis\(\);",
+                clock_hook,
+                clock_src,
+                count=1,
+            )
+            if clk_count != 1:
+                raise RuntimeError("Failed to inject drill clock offset hook in temporary LicenseClock.java")
+            temp_clock = src_dir / "LicenseClock.java"
+            temp_clock.write_text(clock_updated, encoding="utf-8")
+            compile_files.append(str(temp_clock))
 
         base_jar = self.output_dir / "fe" / "lib" / "doris-fe.jar"
         fe_lib = self.output_dir / "fe" / "lib"
@@ -149,7 +183,7 @@ class EphemeralTrustBundle:
                 "-proc:none",
                 "-cp", cp,
                 "-d", str(classes_dir),
-                str(temp_java),
+                *compile_files,
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -283,6 +317,35 @@ class EphemeralTrustBundle:
             "--output", str(signed_path),
         ])
         return signed_path
+
+    def sign_clock_repair(
+        self,
+        challenge_obj: Dict[str, object],
+        repair_id: str,
+        key_name: str = "R1",
+        ttl_seconds: int = 3600,
+    ) -> Tuple[str, Path]:
+        """Sign a compact JWS clock repair certificate bound to a live FE challenge."""
+        now = int(time.time())
+        def _iso_utc(ts: int) -> str:
+            return dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        chal_path = self.artifacts_dir / f"challenge-{repair_id}.json"
+        out_path = self.artifacts_dir / f"repair-{repair_id}.jws"
+        chal_path.write_text(json.dumps(challenge_obj, indent=2) + "\n", encoding="utf-8")
+        kp = self.keys[key_name]
+        self._run_issuer([
+            "repair-sign",
+            "--private-key", str(kp.private_key),
+            "--kid", kp.kid,
+            "--challenge", str(chal_path),
+            "--repair-id", repair_id,
+            "--issued-at", _iso_utc(now - 30),
+            "--not-before", _iso_utc(now - 30),
+            "--expires-at", _iso_utc(now + ttl_seconds),
+            "--output", str(out_path),
+        ])
+        return out_path.read_text(encoding="ascii").strip(), out_path
 
     def cleanup_private_keys(self) -> int:
         """Remove all ephemeral private key files from disk after test completion."""

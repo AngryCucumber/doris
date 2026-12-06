@@ -1526,11 +1526,15 @@ def run_be_asan_jvm_junit_and_ui(repo_root: Path, output_dir: Path, run_dir: Pat
         check=False,
     )
     be_stdout_lines = be_proc.stdout.splitlines()
-    be_passed_77 = "[  PASSED  ] 77 tests." in be_proc.stdout
+    be_passed_all = (
+        "[  PASSED  ]" in be_proc.stdout
+        and "[  FAILED  ]" not in be_proc.stdout
+        and ("77 tests." in be_proc.stdout or "78 tests." in be_proc.stdout)
+    )
     out["BE_ASAN_B04_B05_B08"] = {
-        "passed": be_proc.returncode == 0 and be_passed_77,
+        "passed": be_proc.returncode == 0 and be_passed_all,
         "returncode": be_proc.returncode,
-        "passed_77_tests": be_passed_77,
+        "passed_all_tests": be_passed_all,
         "summary_tail": [ln for ln in be_stdout_lines if "[==========]" in ln or "[  PASSED  ]" in ln or "[  FAILED  ]" in ln][-6:],
     }
 
