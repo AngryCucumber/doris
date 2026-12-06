@@ -62,6 +62,8 @@ class FeNodeConfig:
     log_dir: Path
     gc_mode: str = "zgc"
     heap_mb: int = 1024
+    enable_nmt: bool = True
+    cpu_affinity: Optional[str] = None
     extra_java_opts: str = ""
     extra_conf: Dict[str, str] = dataclasses.field(default_factory=dict)
     helper_addr: Optional[str] = None
@@ -92,6 +94,7 @@ class BeNodeConfig:
     mem_limit: str = "3G"
     jvm_heap_mb: int = 512
     enable_jemalloc_prof: bool = False
+    cpu_affinity: Optional[str] = None
     extra_conf: Dict[str, str] = dataclasses.field(default_factory=dict)
     netns: Optional[str] = None
     pid: Optional[int] = None
@@ -219,8 +222,45 @@ def allocate_free_ports(count: int, start_port: int = 28000, host: str = "127.0.
     return ports
 
 
-def build_fe_java_opts(gc_mode: str, heap_mb: int, log_dir: Path) -> str:
-    """Build deterministic JDK 17 JVM options for ZGC or G1GC with NMT and GC logs."""
+def wrap_with_taskset(cmd: List[str], cpu_affinity: Optional[str]) -> List[str]:
+    """Prefix a command with taskset -c <cores> when CPU pinning is requested."""
+    if not cpu_affinity:
+        return list(cmd)
+    taskset_bin = shutil.which("taskset") or "/usr/bin/taskset"
+    return [taskset_bin, "-c", cpu_affinity, *cmd]
+
+
+def read_proc_cpu_ticks(pid: int) -> Tuple[int, int]:
+    """Return (utime_ticks, stime_ticks) for a Linux PID from /proc/<pid>/stat."""
+    raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace").strip()
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        raise ValueError(f"Malformed /proc/{pid}/stat: {raw[:120]}")
+    fields = raw[rparen + 2 :].split()
+    # After field 2 (comm), field 3 (state) is index 0; utime is field 14 (idx 11), stime is field 15 (idx 12).
+    if len(fields) < 13:
+        raise ValueError(f"Truncated /proc/{pid}/stat for pid={pid}")
+    return int(fields[11]), int(fields[12])
+
+
+def read_proc_cpus_allowed(pid: int) -> Optional[str]:
+    """Return Cpus_allowed_list from /proc/<pid>/status for CPU affinity auditing."""
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("Cpus_allowed_list:"):
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        return None
+    return None
+
+
+def build_fe_java_opts(
+    gc_mode: str,
+    heap_mb: int,
+    log_dir: Path,
+    enable_nmt: bool = True,
+) -> str:
+    """Build deterministic JDK 17 JVM options for ZGC or G1GC with optional NMT and GC logs."""
     gc_mode_norm = gc_mode.strip().lower()
     if gc_mode_norm == "zgc":
         gc_flags = "-XX:+UseZGC -XX:+ZUncommit -XX:ZUncommitDelay=60"
@@ -236,19 +276,24 @@ def build_fe_java_opts(gc_mode: str, heap_mb: int, log_dir: Path) -> str:
         f"-Xms{heap_mb}m",
         f"-Xmx{heap_mb}m",
         gc_flags,
-        "-XX:NativeMemoryTracking=detail",
-        "-XX:+HeapDumpOnOutOfMemoryError",
-        f"-XX:HeapDumpPath={log_dir}",
-        f"-Xlog:gc*,safepoint:file={gc_log}:time,uptime,level,tags:filecount=10,filesize=50M",
-        "-Darrow.enable_null_check_for_get=false",
-        JDK17_ADD_OPENS,
     ]
+    if enable_nmt:
+        opts.append("-XX:NativeMemoryTracking=detail")
+    opts.extend(
+        [
+            "-XX:+HeapDumpOnOutOfMemoryError",
+            f"-XX:HeapDumpPath={log_dir}",
+            f"-Xlog:gc*,safepoint:file={gc_log}:time,uptime,level,tags:filecount=10,filesize=50M",
+            "-Darrow.enable_null_check_for_get=false",
+            JDK17_ADD_OPENS,
+        ]
+    )
     return " ".join(opts)
 
 
 def render_fe_conf(node: FeNodeConfig, java_home: str) -> str:
     """Render an isolated fe.conf for a backtest FE node."""
-    java_opts = build_fe_java_opts(node.gc_mode, node.heap_mb, node.log_dir)
+    java_opts = build_fe_java_opts(node.gc_mode, node.heap_mb, node.log_dir, enable_nmt=node.enable_nmt)
     if node.extra_java_opts:
         java_opts = f"{java_opts} {node.extra_java_opts}"
     lines = [
@@ -594,6 +639,9 @@ class ClusterHarness:
         fe_jar_override: Optional[Path] = None,
         use_netns: bool = False,
         netns_subnet_octet: int = 99,
+        fe_cpu_affinity: Optional[str] = None,
+        be_cpu_affinity: Optional[str] = None,
+        enable_nmt: bool = True,
     ) -> None:
         self.output_dir = output_dir.resolve()
         self.fe_dist = self.output_dir / "fe"
@@ -644,6 +692,8 @@ class ClusterHarness:
                         log_dir=home / "log",
                         gc_mode=gc_mode,
                         heap_mb=fe_heap_mb,
+                        enable_nmt=enable_nmt,
+                        cpu_affinity=fe_cpu_affinity,
                         extra_conf=dict(fe_extra_conf or {}),
                         helper_addr=helper,
                         netns=ns_name,
@@ -668,6 +718,7 @@ class ClusterHarness:
                         mem_limit=be_mem_limit,
                         jvm_heap_mb=be_jvm_heap_mb,
                         enable_jemalloc_prof=enable_jemalloc_prof,
+                        cpu_affinity=be_cpu_affinity,
                         extra_conf=dict(be_extra_conf or {}),
                         netns=ns_name,
                     )
@@ -700,6 +751,8 @@ class ClusterHarness:
                         log_dir=home / "log",
                         gc_mode=gc_mode,
                         heap_mb=fe_heap_mb,
+                        enable_nmt=enable_nmt,
+                        cpu_affinity=fe_cpu_affinity,
                         extra_conf=dict(fe_extra_conf or {}),
                         helper_addr=helper,
                     )
@@ -725,6 +778,7 @@ class ClusterHarness:
                         mem_limit=be_mem_limit,
                         jvm_heap_mb=be_jvm_heap_mb,
                         enable_jemalloc_prof=enable_jemalloc_prof,
+                        cpu_affinity=be_cpu_affinity,
                         extra_conf=dict(be_extra_conf or {}),
                     )
                 )
@@ -811,6 +865,7 @@ class ClusterHarness:
             cmd.extend(["--helper", node.helper_addr])
         if node.netns:
             cmd = ["/usr/sbin/ip", "netns", "exec", node.netns, *cmd]
+        cmd = wrap_with_taskset(cmd, node.cpu_affinity)
         env = build_clean_subprocess_env(self.java_home)
         proc = subprocess.run(
             cmd,
@@ -837,6 +892,7 @@ class ClusterHarness:
         cmd = ["bash", str(node.home_dir / "bin" / "start_be.sh"), "--daemon"]
         if node.netns:
             cmd = ["/usr/sbin/ip", "netns", "exec", node.netns, *cmd]
+        cmd = wrap_with_taskset(cmd, node.cpu_affinity)
         env = build_clean_subprocess_env(self.java_home, extra={"SKIP_CHECK_ULIMIT": "true"})
         proc = subprocess.run(
             cmd,

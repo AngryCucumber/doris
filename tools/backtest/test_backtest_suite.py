@@ -444,5 +444,110 @@ Total: reserved=85885376KB -6755KB, committed=2174444KB +2805KB
         self.assertEqual(parsed["off_heap_committed_delta_kb"], 2805)
 
 
+class AbBenchmarkStatisticalTest(unittest.TestCase):
+    def test_taskset_wrapper_and_proc_cpu_helpers(self) -> None:
+        from cluster_harness import (
+            read_proc_cpu_ticks,
+            read_proc_cpus_allowed,
+            wrap_with_taskset,
+        )
+
+        raw_cmd = ["bash", "start_fe.sh", "--daemon"]
+        self.assertEqual(wrap_with_taskset(raw_cmd, None), raw_cmd)
+        pinned = wrap_with_taskset(raw_cmd, "0-7")
+        self.assertTrue(pinned[0].endswith("taskset"))
+        self.assertEqual(pinned[1:3], ["-c", "0-7"])
+        self.assertEqual(pinned[3:], raw_cmd)
+
+        utime, stime = read_proc_cpu_ticks(os.getpid())
+        self.assertGreaterEqual(utime, 0)
+        self.assertGreaterEqual(stime, 0)
+        cpus = read_proc_cpus_allowed(os.getpid())
+        self.assertIsNotNone(cpus)
+        self.assertNotEqual(cpus, "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            opts_no_nmt = build_fe_java_opts("zgc", 2048, Path(tmp), enable_nmt=False)
+            self.assertNotIn("NativeMemoryTracking", opts_no_nmt)
+            self.assertIn("-XX:+UseZGC", opts_no_nmt)
+            opts_nmt = build_fe_java_opts("zgc", 2048, Path(tmp), enable_nmt=True)
+            self.assertIn("-XX:NativeMemoryTracking=detail", opts_nmt)
+
+    def test_paired_bootstrap_aa_and_ab_gates(self) -> None:
+        from ab_benchmark_suite import (
+            evaluate_aa_noise_calibration,
+            evaluate_ab_comparison,
+            paired_bootstrap_delta_pct,
+        )
+
+        # Deterministic paired bootstrap CI on clean small noise
+        stat = paired_bootstrap_delta_pct(
+            [1000.0, 1002.0, 998.0, 1001.0, 999.0],
+            [1001.0, 1001.0, 999.0, 1000.0, 1000.0],
+            resamples=2000,
+            seed=42,
+        )
+        self.assertEqual(stat["pair_count"], 5)
+        self.assertLess(stat["ci95_max_abs_pct"], 0.25)
+
+        def _make_arm(qps: float, p95: float, p99: float, fe_ms_kq: float, be_ms_kq: float, ok: int = 20000) -> dict:
+            return {
+                "workloads": {
+                    "LP001": {
+                        "ok_count": ok,
+                        "error_count": 0,
+                        "oracle_mismatches": 0,
+                        "qps": qps,
+                        "mean_ms": p95 * 0.5,
+                        "p50_ms": p95 * 0.4,
+                        "p95_ms": p95,
+                        "p99_ms": p99,
+                        "p999_ms": p99 * 1.2,
+                        "fe_cpu_cores": 2.0,
+                        "be_cpu_cores": 3.0,
+                        "fe_cpu_ms_per_kq": fe_ms_kq,
+                        "be_cpu_ms_per_kq": be_ms_kq,
+                    }
+                }
+            }
+
+        # Clean A/A passes strict 1% QPS/CPU and 2% P95/P99 noise gate
+        aa_clean = [
+            (_make_arm(5000.0, 3.0, 5.0, 400.0, 600.0), _make_arm(5015.0, 3.02, 5.03, 401.0, 599.0))
+            for _ in range(5)
+        ]
+        aa_res = evaluate_aa_noise_calibration(aa_clean, workloads=("LP001",), resamples=2000)
+        self.assertTrue(aa_res["passed"])
+
+        # Noisy A/A (>1% QPS drift) fails calibration gate
+        aa_noisy = [
+            (_make_arm(5000.0, 3.0, 5.0, 400.0, 600.0), _make_arm(5120.0, 3.0, 5.0, 400.0, 600.0))
+            for _ in range(5)
+        ]
+        aa_noisy_res = evaluate_aa_noise_calibration(aa_noisy, workloads=("LP001",), resamples=2000)
+        self.assertFalse(aa_noisy_res["passed"])
+
+        # A/B speedup passes all gates and flags significant QPS/P99 improvement
+        ab_gain = [
+            (_make_arm(5000.0, 3.0, 5.0, 400.0, 600.0), _make_arm(5250.0, 2.8, 4.7, 385.0, 590.0))
+            for _ in range(5)
+        ]
+        ab_ok = evaluate_ab_comparison(ab_gain, workloads=("LP001",), resamples=2000)
+        self.assertTrue(ab_ok["passed"])
+        self.assertTrue(ab_ok["workloads"]["LP001"]["significant_qps_improvement"])
+        self.assertTrue(ab_ok["workloads"]["LP001"]["significant_p99_improvement"])
+
+        # A/B regression (>1% QPS drop and >2% P99 increase) fails strictly
+        ab_reg = [
+            (_make_arm(5000.0, 3.0, 5.0, 400.0, 600.0), _make_arm(4850.0, 3.05, 5.25, 415.0, 600.0))
+            for _ in range(5)
+        ]
+        ab_fail = evaluate_ab_comparison(ab_reg, workloads=("LP001",), resamples=2000)
+        self.assertFalse(ab_fail["passed"])
+        self.assertIn("LP001.qps_regression_le_1pct", ab_fail["failed_gates"])
+        self.assertIn("LP001.p99_regression_le_2pct", ab_fail["failed_gates"])
+        self.assertIn("LP001.fe_cpu_per_kq_increase_le_2pct", ab_fail["failed_gates"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -570,7 +570,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--step",
-        choices=("smoke", "boundary", "chaos", "soak"),
+        choices=("smoke", "boundary", "chaos", "soak", "ab"),
         default="smoke",
         help="Execution step to run (default: smoke)",
     )
@@ -626,6 +626,83 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         metavar=("ZGC_REPORT", "G1_REPORT"),
         default=None,
         help="Generate M05 ZGC vs G1GC side-by-side comparison report from two soak-report.json files",
+    )
+    parser.add_argument(
+        "--upstream-output-dir",
+        default=".build-records/upstream-baseline-output",
+        help="Path to clean unmodified upstream Doris 4.0.5 output directory for T3.1 A/B (default: .build-records/upstream-baseline-output)",
+    )
+    parser.add_argument(
+        "--aa-pairs",
+        type=int,
+        default=5,
+        help="Number of A/A noise calibration pairs for --step ab (default: 5)",
+    )
+    parser.add_argument(
+        "--ab-pairs",
+        type=int,
+        default=5,
+        help="Number of alternating A/B pairs (AB/BA/...) for --step ab (default: 5)",
+    )
+    parser.add_argument(
+        "--ab-threads",
+        type=int,
+        default=16,
+        help="Concurrent worker threads per workload for --step ab (default: 16)",
+    )
+    parser.add_argument(
+        "--warmup-per-workload-sec",
+        type=int,
+        default=20,
+        help="Warmup seconds per workload in --step ab (default: 20 x 6 = 120s)",
+    )
+    parser.add_argument(
+        "--measure-per-workload-sec",
+        type=int,
+        default=50,
+        help="Timed measurement seconds per workload in --step ab (default: 50 x 6 = 300s)",
+    )
+    parser.add_argument(
+        "--settle-sec",
+        type=int,
+        default=2,
+        help="Untimed settle seconds before each timed slice in --step ab (default: 2)",
+    )
+    parser.add_argument(
+        "--min-samples-per-window",
+        type=int,
+        default=10000,
+        help="Minimum successful query samples required per workload window in --step ab (default: 10000)",
+    )
+    parser.add_argument(
+        "--fe-cpus",
+        default="0-7",
+        help="CPU core affinity list for FE in --step ab (default: 0-7)",
+    )
+    parser.add_argument(
+        "--be-cpus",
+        default="8-23",
+        help="CPU core affinity list for BE in --step ab (default: 8-23)",
+    )
+    parser.add_argument(
+        "--driver-cpus",
+        default="24-31",
+        help="CPU core affinity list for benchmark driver in --step ab (default: 24-31)",
+    )
+    parser.add_argument(
+        "--ab-workloads",
+        default=None,
+        help="Optional comma-separated subset of workloads for --step ab",
+    )
+    parser.add_argument(
+        "--continue-on-aa-noise",
+        action="store_true",
+        help="Still execute A/B pairs if A/A noise exceeds strict threshold (aa_noise_calibration.passed stays False)",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Reuse already-completed verified arm-record.json files in --run-dir for --step ab",
     )
     return parser.parse_args(argv)
 
@@ -709,6 +786,33 @@ def main(argv: Optional[List[str]] = None) -> int:
             "total_count": len(report["matrix"]),
             "clean_zero_orphans": report["teardown_global"]["clean_zero_orphans"],
             "matrix": report["matrix"],
+        }
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0 if report["passed"] else 1
+
+    if args.step == "ab":
+        from ab_benchmark_suite import run_ab_step  # noqa: E402
+
+        report = run_ab_step(args, repo_root)
+        summary = {
+            "step": report["step"],
+            "protocol": report["protocol"],
+            "passed": report["passed"],
+            "report_path": report["report_path"],
+            "all_path_proofs_passed": report["all_path_proofs_passed"],
+            "all_cpu_pinning_verified": report["all_cpu_pinning_verified"],
+            "aa_passed": (
+                report["aa_noise_calibration"]["passed"]
+                if report.get("aa_noise_calibration") is not None
+                else None
+            ),
+            "ab_passed": (
+                report["ab_comparison"]["passed"]
+                if report.get("ab_comparison") is not None
+                else None
+            ),
+            "total_elapsed_sec": report["total_elapsed_sec"],
+            "teardown_clean": report["teardown_global"]["clean"],
         }
         print(json.dumps(summary, indent=2, ensure_ascii=False))
         return 0 if report["passed"] else 1
