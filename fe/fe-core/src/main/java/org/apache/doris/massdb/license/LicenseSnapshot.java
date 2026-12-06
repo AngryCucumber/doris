@@ -93,6 +93,14 @@ public final class LicenseSnapshot {
     private final boolean invalidSlotsPresent;
     private final long licenseVersion;
     private final long membershipVersion;
+    private final boolean activeDeploymentOk;
+    private final long activeNotBefore;
+    private final long activeExpiresAt;
+    private final LicenseQueryStatus activePostTimeDenial;
+    private final boolean pendingDeploymentOk;
+    private final long pendingNotBefore;
+    private final long pendingExpiresAt;
+    private final LicenseQueryStatus pendingPostTimeDenial;
 
     public LicenseSnapshot(UUID deploymentId, LicenseDocument active, LicenseDocument pending,
             LicenseDocument effectiveBaseCertificate, int registeredFe, int registeredBe,
@@ -115,6 +123,39 @@ public final class LicenseSnapshot {
         this.invalidSlotsPresent = invalidSlotsPresent;
         this.licenseVersion = licenseVersion;
         this.membershipVersion = membershipVersion;
+        if (active != null) {
+            this.activeDeploymentOk = this.deploymentId.equals(active.getDeploymentId());
+            this.activeNotBefore = active.getNotBefore();
+            this.activeExpiresAt = active.getExpiresAt();
+            this.activePostTimeDenial = computePostTimeDenial(active, registeredFe, registeredBe);
+        } else {
+            this.activeDeploymentOk = false;
+            this.activeNotBefore = 0L;
+            this.activeExpiresAt = 0L;
+            this.activePostTimeDenial = null;
+        }
+        if (pending != null) {
+            this.pendingDeploymentOk = this.deploymentId.equals(pending.getDeploymentId());
+            this.pendingNotBefore = pending.getNotBefore();
+            this.pendingExpiresAt = pending.getExpiresAt();
+            this.pendingPostTimeDenial = computePostTimeDenial(pending, registeredFe, registeredBe);
+        } else {
+            this.pendingDeploymentOk = false;
+            this.pendingNotBefore = 0L;
+            this.pendingExpiresAt = 0L;
+            this.pendingPostTimeDenial = null;
+        }
+    }
+
+    private static LicenseQueryStatus computePostTimeDenial(
+            LicenseDocument doc, int registeredFe, int registeredBe) {
+        if (!doc.hasFeature("DATA_QUERY")) {
+            return LicenseQueryStatus.FEATURE_NOT_LICENSED;
+        }
+        if (registeredFe > doc.getMaxFeNodes() || registeredBe > doc.getMaxBeNodes()) {
+            return LicenseQueryStatus.LIMIT_EXCEEDED;
+        }
+        return null;
     }
 
     /** The selected certificate is not itself an admission decision. */
@@ -141,13 +182,14 @@ public final class LicenseSnapshot {
             return LicenseQueryStatus.LICENSE_NOT_READY;
         }
         for (int attempt = 0; attempt < 2; attempt++) {
-            long epoch = clock.getClockEpoch();
-            long now = clock.trustedNowSeconds();
-            boolean suspect = clock.isSuspect();
-            LicenseQueryStatus result = queryStatus(now, suspect);
-            if (clock.isCurrentEpoch(epoch)) {
-                return result;
+            long seconds = clock.admissionSecondsOrSentinel();
+            if (seconds == LicenseClock.ADMISSION_EPOCH_CHANGED) {
+                continue;
             }
+            if (seconds == LicenseClock.ADMISSION_SUSPECT) {
+                return LicenseQueryStatus.CLOCK_SUSPECT;
+            }
+            return queryStatus(seconds, false);
         }
         return LicenseQueryStatus.CLOCK_SUSPECT;
     }
@@ -159,31 +201,37 @@ public final class LicenseSnapshot {
         if (currentClockSuspect || trustedNowSeconds < 0 || trustedNowSeconds > MAX_EPOCH_SECONDS) {
             return LicenseQueryStatus.CLOCK_SUSPECT;
         }
-        LicenseDocument current = currentCertificate(trustedNowSeconds);
-        if (current == null) {
+        if (pending != null && trustedNowSeconds >= pendingNotBefore) {
+            return fastStatus(pendingDeploymentOk, pendingNotBefore, pendingExpiresAt,
+                    pendingPostTimeDenial, trustedNowSeconds);
+        }
+        if (active == null) {
             if (pending != null) {
                 return LicenseQueryStatus.NOT_YET_VALID;
             }
             return invalidSlotsPresent ? LicenseQueryStatus.INVALID : LicenseQueryStatus.MISSING;
         }
-        if (!deploymentId.equals(current.getDeploymentId())) {
+        return fastStatus(activeDeploymentOk, activeNotBefore, activeExpiresAt,
+                activePostTimeDenial, trustedNowSeconds);
+    }
+
+    private static LicenseQueryStatus fastStatus(boolean deploymentOk, long notBefore, long expiresAt,
+            LicenseQueryStatus postTimeDenial, long trustedNowSeconds) {
+        if (!deploymentOk) {
             return LicenseQueryStatus.INVALID;
         }
-        if (trustedNowSeconds < current.getNotBefore()) {
+        if (trustedNowSeconds < notBefore) {
             return LicenseQueryStatus.NOT_YET_VALID;
         }
-        if (trustedNowSeconds >= current.getExpiresAt()) {
+        if (trustedNowSeconds >= expiresAt) {
             return LicenseQueryStatus.EXPIRED;
         }
-        if (!current.hasFeature("DATA_QUERY")) {
-            return LicenseQueryStatus.FEATURE_NOT_LICENSED;
+        if (postTimeDenial != null) {
+            return postTimeDenial;
         }
         // A damaged base-capacity slot must not invalidate a trustworthy query entitlement.
         // The committed base marker gates future member admission, not existing query use.
-        if (registeredFe > current.getMaxFeNodes() || registeredBe > current.getMaxBeNodes()) {
-            return LicenseQueryStatus.LIMIT_EXCEEDED;
-        }
-        return current.getExpiresAt() - trustedNowSeconds <= EXPIRING_SECONDS
+        return expiresAt - trustedNowSeconds <= EXPIRING_SECONDS
                 ? LicenseQueryStatus.EXPIRING : LicenseQueryStatus.VALID;
     }
 

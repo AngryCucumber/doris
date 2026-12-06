@@ -308,8 +308,31 @@ public final class LicenseClock {
         return read(current, true);
     }
 
+    static final long ADMISSION_SUSPECT = -1L;
+    static final long ADMISSION_EPOCH_CHANGED = -2L;
+
     public long trustedNowSeconds() {
         return trustedNowMillis() / 1000;
+    }
+
+    /**
+     * Allocation-free admission read returning trusted UTC seconds (>= 0), ADMISSION_SUSPECT (-1)
+     * when the clock is suspect within a stable epoch, or ADMISSION_EPOCH_CHANGED (-2) when a
+     * concurrent repair changed the epoch during the read.
+     */
+    long admissionSecondsOrSentinel() {
+        Anchor current = anchor;
+        long epoch = current.facts.clockEpoch;
+        long nowMillis = read(current, true);
+        boolean suspect = committedSuspect
+                || (enforced && (current.rollbackSuspect.get() || current.startupSuspect.get()) && settled());
+        if (anchor.facts.clockEpoch != epoch) {
+            return ADMISSION_EPOCH_CHANGED;
+        }
+        if (suspect || nowMillis < 0) {
+            return ADMISSION_SUSPECT;
+        }
+        return nowMillis / 1000;
     }
 
     /** The confirmed time only: watermarks, imports and status pages; never ahead of what is persisted safe. */

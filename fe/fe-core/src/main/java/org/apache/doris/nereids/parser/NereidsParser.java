@@ -49,15 +49,18 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import org.antlr.v4.runtime.BaseErrorListener;
+import org.antlr.v4.runtime.CharStream;
 import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.CommonTokenStream;
 import org.antlr.v4.runtime.ConsoleErrorListener;
+import org.antlr.v4.runtime.Lexer;
 import org.antlr.v4.runtime.ParserRuleContext;
 import org.antlr.v4.runtime.RecognitionException;
 import org.antlr.v4.runtime.Recognizer;
 import org.antlr.v4.runtime.Token;
 import org.antlr.v4.runtime.TokenSource;
 import org.antlr.v4.runtime.atn.PredictionMode;
+import org.antlr.v4.runtime.misc.Interval;
 import org.antlr.v4.runtime.misc.ParseCancellationException;
 import org.antlr.v4.runtime.tree.TerminalNode;
 import org.apache.commons.collections4.CollectionUtils;
@@ -80,6 +83,25 @@ import javax.annotation.Nullable;
 public class NereidsParser {
     public static final Logger LOG = LogManager.getLogger(NereidsParser.class);
     private static final ParseErrorListener PARSE_ERROR_LISTENER = new ParseErrorListener();
+    private static final BaseErrorListener LEXER_ERROR_LISTENER = new BaseErrorListener() {
+        @Override
+        public void syntaxError(Recognizer<?, ?> recognizer, Object offendingSymbol, int line,
+                int charPositionInLine, String msg, RecognitionException e) {
+            String sql = null;
+            if (recognizer instanceof Lexer) {
+                CharStream input = ((Lexer) recognizer).getInputStream();
+                if (input != null && input.size() > 0) {
+                    sql = input.getText(Interval.of(0, input.size() - 1));
+                }
+            }
+            if (sql != null && LicenseSqlRedactor.isSensitive(sql)) {
+                PARSE_ERROR_LISTENER.syntaxError(recognizer, offendingSymbol, line, charPositionInLine, msg, e);
+            } else {
+                ConsoleErrorListener.INSTANCE.syntaxError(
+                        recognizer, offendingSymbol, line, charPositionInLine, msg, e);
+            }
+        }
+    };
     private static final PostProcessor POST_PROCESSOR = new PostProcessor();
 
     private static final BitSet EXPLAIN_TOKENS = new BitSet();
@@ -515,18 +537,7 @@ public class NereidsParser {
         DorisLexer lexer = new DorisLexer(new CaseInsensitiveStream(CharStreams.fromString(sql)));
         lexer.isNoBackslashEscapes = SqlModeHelper.hasNoBackSlashEscapes();
         lexer.removeErrorListeners();
-        lexer.addErrorListener(new BaseErrorListener() {
-            @Override
-            public void syntaxError(Recognizer<?, ?> recognizer, Object offendingSymbol, int line,
-                    int charPositionInLine, String msg, RecognitionException e) {
-                if (LicenseSqlRedactor.isSensitive(sql)) {
-                    PARSE_ERROR_LISTENER.syntaxError(recognizer, offendingSymbol, line, charPositionInLine, msg, e);
-                } else {
-                    ConsoleErrorListener.INSTANCE.syntaxError(
-                            recognizer, offendingSymbol, line, charPositionInLine, msg, e);
-                }
-            }
-        });
+        lexer.addErrorListener(LEXER_ERROR_LISTENER);
         CommonTokenStream tokenStream = new CommonTokenStream(lexer);
         tokenStream.fill();
         return tokenStream;

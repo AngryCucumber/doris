@@ -168,7 +168,7 @@ public class StatementContext implements Closeable {
     private final Map<CTEId, LogicalPlan> rewrittenCteConsumer = new HashMap<>();
     private final Set<String> viewDdlSqlSet = Sets.newHashSet();
     private final SqlCacheContext sqlCacheContext;
-    private final LicenseQueryGuard.Facts licenseQueryFacts = new LicenseQueryGuard.Facts();
+    private LicenseQueryGuard.Facts licenseQueryFacts;
     private LicenseQueryGuard.Classification licenseQueryClassification;
 
     // generate for next id for prepared statement's placeholders, which is
@@ -355,6 +355,9 @@ public class StatementContext implements Closeable {
     }
 
     public LicenseQueryGuard.Facts getLicenseQueryFacts() {
+        if (licenseQueryFacts == null) {
+            licenseQueryFacts = new LicenseQueryGuard.Facts();
+        }
         return licenseQueryFacts;
     }
 

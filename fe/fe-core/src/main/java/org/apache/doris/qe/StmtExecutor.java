@@ -1386,7 +1386,9 @@ public class StmtExecutor {
             if (logicalPlan instanceof org.apache.doris.nereids.trees.plans.algebra.SqlCache) {
                 NereidsPlanner nereidsPlanner = (NereidsPlanner) planner;
                 PhysicalSqlCache physicalSqlCache = (PhysicalSqlCache) nereidsPlanner.getPhysicalPlan();
-                markLicenseQueryStarted();
+                // checkLicenseBeforeDispatch() already admitted this execution above with no
+                // intermediate queue wait or blocking dispatch; mark started without rechecking.
+                licenseQueryStarted = true;
                 sendCachedValues(channel, physicalSqlCache.getCacheValues(), logicalPlanAdapter, false, true);
                 return;
             }
