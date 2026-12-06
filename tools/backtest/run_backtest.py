@@ -608,6 +608,25 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--duration-hours", type=float, default=4.0, help="Soak duration in hours (default: 4.0)"
     )
+    parser.add_argument(
+        "--warmup-minutes",
+        type=float,
+        default=None,
+        help="Optional warmup exclusion window in minutes for soak (default: 30m for >=3h, 10m for 1h)",
+    )
+    parser.add_argument(
+        "--target-point-rps",
+        type=float,
+        default=300.0,
+        help="Target point-lookup RPS for soak driver (default: 300.0)",
+    )
+    parser.add_argument(
+        "--compare-gc-reports",
+        nargs=2,
+        metavar=("ZGC_REPORT", "G1_REPORT"),
+        default=None,
+        help="Generate M05 ZGC vs G1GC side-by-side comparison report from two soak-report.json files",
+    )
     return parser.parse_args(argv)
 
 
@@ -619,6 +638,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.run_dir = str(
             repo_root / ".build-records" / "backtest-runs" / f"{args.step}-{args.gc}-{stamp}"
         )
+
+    if args.compare_gc_reports:
+        from soak_suite import build_gc_comparison_report  # noqa: E402
+
+        zgc_p = Path(args.compare_gc_reports[0]).resolve()
+        g1_p = Path(args.compare_gc_reports[1]).resolve()
+        out_p = Path(args.run_dir).resolve() / "step4-zgc-vs-g1-comparison.json"
+        comp = build_gc_comparison_report(zgc_p, g1_p, out_p)
+        print(json.dumps(comp, indent=2, ensure_ascii=False))
+        return 0 if comp["both_passed"] else 1
 
     if args.step == "smoke":
         report = run_smoke_step(args, repo_root)
@@ -656,6 +685,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         summary = {
             "step": report["step"],
             "gc_mode": report["gc_mode"],
+            "passed": report["passed"],
+            "report_path": report["report_path"],
+            "passed_count": sum(1 for item in report["matrix"] if item["passed"]),
+            "total_count": len(report["matrix"]),
+            "clean_zero_orphans": report["teardown_global"]["clean_zero_orphans"],
+            "matrix": report["matrix"],
+        }
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0 if report["passed"] else 1
+
+    if args.step == "soak":
+        from soak_suite import run_soak_step  # noqa: E402
+
+        report = run_soak_step(args, repo_root)
+        summary = {
+            "step": report["step"],
+            "gc_mode": report["gc_mode"],
+            "duration_hours": report["duration_hours"],
             "passed": report["passed"],
             "report_path": report["report_path"],
             "passed_count": sum(1 for item in report["matrix"] if item["passed"]),

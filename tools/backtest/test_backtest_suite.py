@@ -364,5 +364,85 @@ class ClusterHarnessConfigTest(unittest.TestCase):
             self.assertEqual((dist / "fe" / "lib" / "doris-fe.jar").read_bytes(), b"prod-jar")
 
 
+class SoakHelpersAndParsersTest(unittest.TestCase):
+    def test_zgc_cycle_duration_live_series_and_g1_non_explicit(self) -> None:
+        zgc_log = """
+[2026-12-06T08:58:21.251+0800][10.000s][info][gc,start    ] GC(0) Garbage Collection (Proactive)
+[2026-12-06T08:58:21.258+0800][10.007s][info][gc,heap     ] GC(0)      Live:         -                52M (5%)           52M (5%)           52M (5%)
+[2026-12-06T08:58:21.261+0800][10.010s][info][gc          ] GC(0) Garbage Collection (Proactive) 110M(11%)->80M(8%)
+[2026-12-06T08:59:21.251+0800][70.000s][info][gc,start    ] GC(1) Garbage Collection (Proactive)
+[2026-12-06T08:59:21.260+0800][70.009s][info][gc,heap     ] GC(1)      Live:         -                53M (5%)           53M (5%)           53M (5%)
+[2026-12-06T08:59:21.263+0800][70.012s][info][gc          ] GC(1) Garbage Collection (Proactive) 115M(11%)->81M(8%)
+[2026-12-06T09:00:21.251+0800][130.000s][info][gc,start   ] GC(2) Garbage Collection (Proactive)
+[2026-12-06T09:00:21.260+0800][130.009s][info][gc,heap    ] GC(2)      Live:         -                52M (5%)           52M (5%)           52M (5%)
+[2026-12-06T09:00:21.261+0800][130.010s][info][gc         ] GC(2) Garbage Collection (Proactive) 112M(11%)->80M(8%)
+[2026-12-06T09:01:21.251+0800][190.000s][info][gc,start   ] GC(3) Garbage Collection (Proactive)
+[2026-12-06T09:01:21.260+0800][190.011s][info][gc,heap    ] GC(3)      Live:         -                52M (5%)           52M (5%)           52M (5%)
+[2026-12-06T09:01:21.264+0800][190.014s][info][gc         ] GC(3) Garbage Collection (Proactive) 114M(11%)->80M(8%)
+"""
+        parsed = parse_gc_log(zgc_log)
+        self.assertEqual(parsed["zgc_live_sample_count"], 4)
+        self.assertEqual(parsed["zgc_live_latest_mb"], 52.0)
+        self.assertAlmostEqual(parsed["zgc_cycle_duration_first_half_avg_ms"], 11.0, places=2)
+        self.assertAlmostEqual(parsed["zgc_cycle_duration_second_half_avg_ms"], 12.0, places=2)
+
+        g1_log = """
+[10.0s][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 400M->100M(1024M) 18.500ms
+[20.0s][info][gc] GC(2) Pause Full (Heap Inspection Initiated GC) 300M->120M(1024M) 412.000ms
+[30.0s][info][gc] GC(3) Pause Full (Heap Dump Initiated GC) 260M->130M(1024M) 66.500ms
+"""
+        pg1 = parse_gc_log(g1_log)
+        self.assertEqual(pg1["full_gc_explicit"], 2)
+        self.assertEqual(pg1["full_gc_non_explicit"], 0)
+        self.assertAlmostEqual(pg1["g1_non_explicit_pause_max_ms"], 18.5)
+        self.assertAlmostEqual(pg1["g1_pause_max_ms"], 412.0)
+
+    def test_jeprof_parser_and_soak_drift_evaluators(self) -> None:
+        from memory_monitor import parse_jeprof_text
+        from soak_suite import _evaluate_handle_stability, _evaluate_latency_drift
+
+        sample_jeprof = """
+Total: 12.5 MB
+     8.0  64.0%  64.0%      8.0  64.0% doris::vectorized::DataTypeStringSerDe::write_column
+     4.5  36.0% 100.0%      4.5  36.0% rocksdb::BlockBasedTable::Open
+"""
+        parsed = parse_jeprof_text(sample_jeprof)
+        self.assertAlmostEqual(parsed["total_mb"], 12.5)
+        self.assertEqual(len(parsed["suspect_hotspots"]), 1)
+        self.assertIn("DataTypeStringSerDe", parsed["suspect_hotspots"][0]["symbol"])
+
+        windows = [
+            {"ts": 100.0 + i * 60.0, "chaos_active": False, "point_ok": 18000, "point_p99_ms": 10.0 + (i * 0.05)}
+            for i in range(9)
+        ]
+        drift_ok = _evaluate_latency_drift(windows, warmup_end_ts=100.0)
+        self.assertTrue(drift_ok["passed"])
+
+        bad_windows = [
+            {"ts": 100.0 + i * 60.0, "chaos_active": False, "point_ok": 18000, "point_p99_ms": 10.0 if i < 6 else 18.0}
+            for i in range(9)
+        ]
+        drift_bad = _evaluate_latency_drift(bad_windows, warmup_end_ts=100.0)
+        self.assertFalse(drift_bad["passed"])
+
+        stable = _evaluate_handle_stability([(float(i), 200 + (i % 3)) for i in range(10)])
+        self.assertTrue(stable["passed"])
+        leaking = _evaluate_handle_stability([(float(i), 200 + i * 5) for i in range(10)])
+        self.assertFalse(leaking["passed"])
+
+    def test_nmt_diff_handles_fixed_heap_omitted_zero_delta(self) -> None:
+        from memory_monitor import parse_nmt_output
+
+        fixed_heap_diff = """
+Native Memory Tracking:
+Total: reserved=85885376KB -6755KB, committed=2174444KB +2805KB
+-                 Java Heap (reserved=75497472KB, committed=1572864KB)
+-                     Class (reserved=1051259KB +144KB, committed=25787KB +400KB)
+"""
+        parsed = parse_nmt_output(fixed_heap_diff)
+        self.assertEqual(parsed["off_heap_committed_kb"], 2174444 - 1572864)
+        self.assertEqual(parsed["off_heap_committed_delta_kb"], 2805)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -32,8 +32,14 @@ NMT_TOTAL_RE = re.compile(
 NMT_SECTION_RE = re.compile(
     r"^-\s+([A-Za-z0-9 _/-]+?)\s+\(reserved=(\d+)KB(?:\s+\(?([+-]\d+)KB\)?)?,\s+committed=(\d+)KB(?:\s+\(?([+-]\d+)KB\)?)?"
 )
+ZGC_START_RE = re.compile(
+    r"\[([0-9.]+)s\].*?GC\((\d+)\)\s+Garbage Collection \(([^)]+)\)\s*$"
+)
+ZGC_LIVE_RE = re.compile(
+    r"\[([0-9.]+)s\].*?GC\((\d+)\)\s+Live:\s+-\s+(\d+)M\s+\(\d+%\)"
+)
 ZGC_CYCLE_RE = re.compile(
-    r"GC\((\d+)\)\s+Garbage Collection \(([^)]+)\)\s+(\d+)M\(\d+%\)->(\d+)M\(\d+%\)"
+    r"(?:\[([0-9.]+)s\].*?)?GC\((\d+)\)\s+Garbage Collection \(([^)]+)\)\s+(\d+)M\(\d+%\)->(\d+)M\(\d+%\)"
 )
 ZGC_PAUSE_RE = re.compile(
     r"GC\((\d+)\)\s+Pause\s+(Mark Start|Mark End|Relocate Start)(?:\s+\([^)]*\))?\s+([0-9.]+)ms"
@@ -43,6 +49,15 @@ ZGC_STALL_RE = re.compile(
 )
 G1_PAUSE_RE = re.compile(
     r"GC\((\d+)\)\s+Pause\s+(Young|Remark|Cleanup|Full)(?:\s+\(([^)]*)\))?.*?([0-9.]+)ms\s*$"
+)
+JEPROF_ROW_RE = re.compile(
+    r"^\s*([-+]?[0-9.]+)\s+([-+]?[0-9.]+)%\s+([-+]?[0-9.]+)%\s+([-+]?[0-9.]+)\s+([-+]?[0-9.]+)%\s+(.+?)\s*$"
+)
+BE_JEPROF_SUSPECT_TOKENS = (
+    "DataTypeStringSerDe",
+    "VMysqlResultWriter",
+    "FunctionSearch",
+    "Roaring",
 )
 
 AUDIT_SUSPECT_PREFIXES = (
@@ -181,13 +196,10 @@ def parse_nmt_output(text: str) -> Dict[str, Any]:
     heap_sec = parsed["sections"].get("Java Heap")
     if parsed["total_committed_kb"] is not None and heap_sec is not None:
         parsed["off_heap_committed_kb"] = parsed["total_committed_kb"] - heap_sec["committed_kb"]
-        if (
-            parsed["total_committed_delta_kb"] is not None
-            and heap_sec["committed_delta_kb"] is not None
-        ):
-            parsed["off_heap_committed_delta_kb"] = (
-                parsed["total_committed_delta_kb"] - heap_sec["committed_delta_kb"]
-            )
+        if parsed["total_committed_delta_kb"] is not None:
+            # With fixed -Xms == -Xmx, `summary.diff` omits the (+0KB) delta on Java Heap.
+            heap_delta = heap_sec["committed_delta_kb"] if heap_sec["committed_delta_kb"] is not None else 0
+            parsed["off_heap_committed_delta_kb"] = parsed["total_committed_delta_kb"] - heap_delta
         else:
             parsed["off_heap_committed_delta_kb"] = None
     else:
@@ -259,9 +271,13 @@ def _percentile(values: Sequence[float], pct: float) -> Optional[float]:
 def parse_gc_log(text: str) -> Dict[str, Any]:
     """Parse JDK 17 ZGC and G1GC unified GC logs (-Xlog:gc*)."""
     zgc_cycles: List[Dict[str, Any]] = []
+    zgc_start_uptimes: Dict[int, float] = {}
+    zgc_cycle_durations_ms: List[float] = []
+    zgc_live_series: List[Tuple[float, float]] = []
     zgc_pauses_ms: List[float] = []
     zgc_stall_durations_ms: List[float] = []
     g1_pauses_ms: List[float] = []
+    g1_non_explicit_pauses_ms: List[float] = []
     full_gc_total = 0
     full_gc_explicit = 0
     full_gc_non_explicit = 0
@@ -281,14 +297,32 @@ def parse_gc_log(text: str) -> Dict[str, Any]:
         if "To-space exhausted" in line or "To-Space Exhausted" in line:
             g1_to_space_exhausted += 1
 
+        m_zstart = ZGC_START_RE.search(line)
+        if m_zstart:
+            zgc_start_uptimes[int(m_zstart.group(2))] = float(m_zstart.group(1))
+            continue
+
+        m_zlive = ZGC_LIVE_RE.search(line)
+        if m_zlive:
+            zgc_live_series.append((float(m_zlive.group(1)), float(int(m_zlive.group(3)) * 1024 * 1024)))
+            continue
+
         m_zcycle = ZGC_CYCLE_RE.search(line)
         if m_zcycle:
+            end_uptime = float(m_zcycle.group(1)) if m_zcycle.group(1) else None
+            gc_id = int(m_zcycle.group(2))
+            dur_ms: Optional[float] = None
+            if end_uptime is not None and gc_id in zgc_start_uptimes:
+                dur_ms = round(max(0.0, (end_uptime - zgc_start_uptimes[gc_id]) * 1000.0), 3)
+                zgc_cycle_durations_ms.append(dur_ms)
             zgc_cycles.append(
                 {
-                    "gc_id": int(m_zcycle.group(1)),
-                    "cause": m_zcycle.group(2),
-                    "before_mb": int(m_zcycle.group(3)),
-                    "after_mb": int(m_zcycle.group(4)),
+                    "gc_id": gc_id,
+                    "cause": m_zcycle.group(3),
+                    "before_mb": int(m_zcycle.group(4)),
+                    "after_mb": int(m_zcycle.group(5)),
+                    "uptime_sec": end_uptime,
+                    "duration_ms": dur_ms,
                 }
             )
             continue
@@ -304,17 +338,41 @@ def parse_gc_log(text: str) -> Dict[str, Any]:
             cause = m_g1.group(3) or ""
             pause_ms = float(m_g1.group(4))
             g1_pauses_ms.append(pause_ms)
+            is_explicit = (
+                "System.gc" in cause
+                or "Heap Inspection" in cause
+                or "Heap Dump" in cause
+                or "Diagnostic Command" in cause
+            )
+            if not is_explicit:
+                g1_non_explicit_pauses_ms.append(pause_ms)
             if phase == "Full":
                 full_gc_total += 1
-                if "System.gc" in cause or "Heap Inspection" in cause or "Diagnostic Command" in cause:
+                if is_explicit:
                     full_gc_explicit += 1
                 else:
                     full_gc_non_explicit += 1
 
     all_pauses = zgc_pauses_ms + g1_pauses_ms
+    all_non_explicit_pauses = zgc_pauses_ms + g1_non_explicit_pauses_ms
+    zgc_first_half_avg: Optional[float] = None
+    zgc_second_half_avg: Optional[float] = None
+    if len(zgc_cycle_durations_ms) >= 4:
+        mid = len(zgc_cycle_durations_ms) // 2
+        zgc_first_half_avg = round(sum(zgc_cycle_durations_ms[:mid]) / mid, 3)
+        zgc_second_half_avg = round(
+            sum(zgc_cycle_durations_ms[mid:]) / (len(zgc_cycle_durations_ms) - mid), 3
+        )
     return {
         "zgc_cycle_count": len(zgc_cycles),
         "zgc_last_cycle": zgc_cycles[-1] if zgc_cycles else None,
+        "zgc_cycle_duration_p99_ms": _percentile(zgc_cycle_durations_ms, 99.0),
+        "zgc_cycle_duration_max_ms": max(zgc_cycle_durations_ms) if zgc_cycle_durations_ms else None,
+        "zgc_cycle_duration_first_half_avg_ms": zgc_first_half_avg,
+        "zgc_cycle_duration_second_half_avg_ms": zgc_second_half_avg,
+        "zgc_live_sample_count": len(zgc_live_series),
+        "zgc_live_latest_mb": round(zgc_live_series[-1][1] / (1024.0 * 1024.0), 2) if zgc_live_series else None,
+        "zgc_live_series": zgc_live_series,
         "zgc_allocation_stalls": len(zgc_stall_durations_ms),
         "zgc_allocation_stall_max_ms": max(zgc_stall_durations_ms) if zgc_stall_durations_ms else None,
         "zgc_pause_count": len(zgc_pauses_ms),
@@ -323,6 +381,10 @@ def parse_gc_log(text: str) -> Dict[str, Any]:
         "g1_pause_count": len(g1_pauses_ms),
         "g1_pause_max_ms": max(g1_pauses_ms) if g1_pauses_ms else None,
         "g1_pause_p99_ms": _percentile(g1_pauses_ms, 99.0),
+        "g1_non_explicit_pause_max_ms": (
+            max(g1_non_explicit_pauses_ms) if g1_non_explicit_pauses_ms else None
+        ),
+        "g1_non_explicit_pause_p99_ms": _percentile(g1_non_explicit_pauses_ms, 99.0),
         "g1_evacuation_failures": g1_evacuation_failures,
         "g1_to_space_exhausted": g1_to_space_exhausted,
         "full_gc_total": full_gc_total,
@@ -331,6 +393,48 @@ def parse_gc_log(text: str) -> Dict[str, Any]:
         "all_pause_count": len(all_pauses),
         "all_pause_max_ms": max(all_pauses) if all_pauses else None,
         "all_pause_p99_ms": _percentile(all_pauses, 99.0),
+        "all_non_explicit_pause_p99_ms": _percentile(all_non_explicit_pauses, 99.0),
+    }
+
+
+def parse_jeprof_text(text: str, top_n: int = 20) -> Dict[str, Any]:
+    """Parse `jeprof --text --base=...` output for net-growth totals and suspect hotspots."""
+    total_mb: Optional[float] = None
+    rows: List[Dict[str, Any]] = []
+    suspect_rows: List[Dict[str, Any]] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("Total:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    total_mb = float(parts[1])
+                except ValueError:
+                    pass
+            continue
+        m = JEPROF_ROW_RE.match(raw_line)
+        if not m:
+            continue
+        flat_mb = float(m.group(1))
+        flat_pct = float(m.group(2))
+        cum_mb = float(m.group(4))
+        cum_pct = float(m.group(5))
+        symbol = m.group(6).strip()
+        row = {
+            "flat_mb": flat_mb,
+            "flat_pct": flat_pct,
+            "cum_mb": cum_mb,
+            "cum_pct": cum_pct,
+            "symbol": symbol,
+        }
+        rows.append(row)
+        if any(tok in symbol for tok in BE_JEPROF_SUSPECT_TOKENS):
+            suspect_rows.append(row)
+    return {
+        "total_mb": total_mb,
+        "row_count": len(rows),
+        "top_rows": rows[:top_n],
+        "suspect_hotspots": [r for r in suspect_rows if r["cum_mb"] > 0 or r["flat_mb"] > 0][:top_n],
     }
 
 
@@ -722,10 +826,16 @@ class MemoryMonitor:
         pid: int,
         gc_mode: str,
         gc_log_path: Optional[Path] = None,
+        https_port: Optional[int] = None,
+        cafile: Optional[Path] = None,
     ) -> Dict[str, Any]:
         ts = time.time()
-        prom_resp = http_request(f"http://{host}:{http_port}/metrics", timeout=10.0)
-        core_resp = http_request(f"http://{host}:{http_port}/metrics?type=core", timeout=10.0)
+        if https_port is not None and cafile is not None:
+            base_url = f"https://{host}:{https_port}"
+        else:
+            base_url = f"http://{host}:{http_port}"
+        prom_resp = http_request(f"{base_url}/metrics", timeout=10.0, cafile=cafile)
+        core_resp = http_request(f"{base_url}/metrics?type=core", timeout=10.0, cafile=cafile)
         if prom_resp.status != 200:
             raise RuntimeError(f"FE /metrics returned HTTP {prom_resp.status}")
         metrics = extract_fe_metrics(
@@ -737,6 +847,7 @@ class MemoryMonitor:
         gc_log_summary = None
         if gc_log_path and gc_log_path.is_file():
             gc_log_summary = parse_gc_log(gc_log_path.read_text(encoding="utf-8", errors="replace"))
+            gc_log_summary.pop("zgc_live_series", None)
         heap_info = self.capture_heap_info(pid)
         return {
             "timestamp": ts,
@@ -756,6 +867,11 @@ class MemoryMonitor:
         pid: int,
     ) -> Dict[str, Any]:
         ts = time.time()
+        # Trigger Doris BE ProcessProfile::refresh_profile() so MemTracker & untracked bvars are fresh.
+        try:
+            http_request(f"http://{host}:{webserver_port}/profile", timeout=10.0)
+        except Exception:  # noqa: BLE001
+            pass
         prom_resp = http_request(f"http://{host}:{webserver_port}/metrics", timeout=10.0)
         if prom_resp.status != 200:
             raise RuntimeError(f"BE /metrics returned HTTP {prom_resp.status}")
